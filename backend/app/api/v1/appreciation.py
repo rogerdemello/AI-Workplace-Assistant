@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from typing import List
 from uuid import UUID
@@ -6,7 +6,8 @@ from uuid import UUID
 from ...database import get_db
 from ...schemas.appreciation import AppreciationCreate, AppreciationResponse
 from ...auth import get_current_user
-from ...models.user import User
+from ...models.user import User, UserStatus
+from ...auth.scope import can_view_employee
 from ...services.appreciation_service import create_appreciation, get_all_appreciations, get_user_appreciations
 
 router = APIRouter(prefix="/appreciation", tags=["appreciation"])
@@ -18,6 +19,11 @@ def send_appreciation(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if appreciation.to_user_id == current_user.id:
+        raise HTTPException(status_code=400, detail="You cannot send appreciation to yourself")
+    recipient = db.query(User).filter(User.id == appreciation.to_user_id, User.status == UserStatus.active).first()
+    if recipient is None:
+        raise HTTPException(status_code=404, detail="Recipient not found")
     record = create_appreciation(
         db=db,
         from_user_id=current_user.id,
@@ -30,7 +36,7 @@ def send_appreciation(
 
 @router.get("", response_model=List[AppreciationResponse])
 def list_appreciations(
-    limit: int = 100,
+    limit: int = Query(100, ge=1, le=500),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -45,12 +51,11 @@ def list_appreciations(
 @router.get("/user/{user_id}", response_model=List[AppreciationResponse])
 def user_appreciations(
     user_id: UUID,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    # Users can only view their own appreciate unless they're manager/hr/admin
-    if user_id != current_user.id and current_user.role not in ["hr", "admin", "manager"]:
+    if not can_view_employee(db, current_user, user_id):
         raise HTTPException(status_code=403, detail="Not authorized to view this user's appreciate")
     
     records = get_user_appreciations(db=db, user_id=user_id, limit=limit)

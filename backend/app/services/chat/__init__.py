@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session
 import redis
 import os
 
+from ...config import settings
+
 from ...models.conversation import Conversation, Message, ConversationStatus, MessageSender as ModelMessageSender
 from ...schemas.chat import MessageSender as SchemaMessageSender
 
@@ -16,7 +18,7 @@ def get_redis_client() -> Optional[redis.Redis]:
     if _redis_client is None:
         try:
             _redis_client = redis.from_url(
-                os.getenv("REDIS_URL", "redis://localhost:6379"),
+                settings.REDIS_URL,
                 socket_connect_timeout=0.3, socket_timeout=0.3,
             )
             _redis_client.ping()  # type: ignore[attr-defined]

@@ -6,6 +6,7 @@ HR / life / productivity flows remain in _dispatch and v2 agents unless extended
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 from ...services.hr_personality import detect_conversation_mode
@@ -24,33 +25,125 @@ class ConversationOrchestrator:
         self.service = smart_service
         self.flow_manager = FlowManager()
         self.capabilities = get_capabilities()
+        self._reply_kind = "structured"
         self.life_agent = LifeAssistantAgent(db=self.service.db, user_id=self.service.user_id)
         self.productivity_agent = ProductivityAgent(db=self.service.db, user_id=self.service.user_id)
 
     def run(self, message: str) -> Dict[str, Any]:
+        from ..advisors import route_advisor
+        from ...ai_client.reply_language import reset_reply_language, set_reply_language
+        from .i18n_catalog import localize_reply
+        from .language import get_language_preference, resolve_language
+
+        self._decision = None
+        flow_ctx = self.service.flow_context
+        try:
+            preference = get_language_preference(self.service.db, self.service.user_id)
+        except Exception:
+            preference = "auto"
+        self._lang = resolve_language(
+            message or "",
+            preference=preference,
+            previous=flow_ctx.get("_lang"),
+            previous_romanised=bool(flow_ctx.get("_lang_rom")),
+        )
+        if self._lang.source != "sticky" or not flow_ctx.get("_lang"):
+            flow_ctx["_lang"] = self._lang.message_language
+            flow_ctx["_lang_rom"] = bool(self._lang.romanised)
+        reply_lang = self._lang.reply_language
+        flow_ctx["_reply_language"] = reply_lang
+
+        token = set_reply_language(reply_lang, romanised=self._lang.romanised)
+        try:
+            result = self._run_inner(message)
+        finally:
+            reset_reply_language(token)
+        if reply_lang != "en" and not result.get("crisis"):
+            result["response"] = localize_reply(result.get("response") or "", reply_lang)
+        result["language"] = reply_lang
+        decision = self._decision or route_advisor(
+            message, result.get("intent"), (result.get("context") or {}).get("active_flow")
+        )
+        payload = decision.to_dict()
+        self.service.flow_context["_mark_advisor_decision"] = payload
+        result["advisor"] = payload
+        result["persona"] = decision.persona
+        return result
+
+    @property
+    def _reply_language(self) -> str:
+        lang = getattr(self, "_lang", None)
+        return lang.reply_language if lang else "en"
+
+    def _normalise_for_intent(self, message: str) -> tuple:
+        """Return ``(flow_message, intent_text)`` for a non-English message.
+
+        ``flow_message`` only changes for bare control/slot answers ("si", "annuler", "krank")
+        so flows keep the employee's own words. ``intent_text`` is an English-hint form used by
+        the keyword-based intent code; it is never stored or shown.
+        """
+        from .language import llm_translate_to_english, normalise_slot_answer, normalise_to_english
+
+        lang = self._lang.message_language
+        if lang == "en":
+            return message, message
+        flow_msg = message
+        if self.service.current_flow or self.service.flow_context.get(self.service.HR_HANDOFF_KEY):
+            flow_msg, _ = normalise_slot_answer(
+                message, lang, self.service.flow_context.get("last_question")
+            )
+        intent_text, changed = normalise_to_english(message, lang)
+        if changed and intent_text in {"yes", "no", "cancel"}:
+            flow_msg = intent_text
+        if not changed and not self.service.current_flow and len(message.split()) >= 2:
+            translated = llm_translate_to_english(message, lang)
+            if translated:
+                intent_text = translated
+        return flow_msg, (flow_msg if flow_msg != message else intent_text)
+
+    def _run_inner(self, message: str) -> Dict[str, Any]:
         if not message or not message.strip():
             return self.service._empty_message_response()
 
         _fast = bool(settings.FAST_CHAT_MODE)
 
+        # Safety gate first: self-harm language never reaches routing, the model,
+        # the compressor or the sentence cap.
+        from ..safety.crisis import detect_crisis
+
+        if detect_crisis(message):
+            return self._crisis_turn(message)
+
+        raw_message = message
+        message, intent_text = self._normalise_for_intent(raw_message)
+        reply_lang = self._reply_language
+
+        handoff = self._maybe_handle_hr_handoff(message)
+        if handoff is not None:
+            return handoff
+
+        cancelled = self._maybe_cancel_flow(message)
+        if cancelled is not None:
+            return cancelled
+
         from .compound_intent import analyze_compound
 
-        self.service.flow_context["_mark_compound"] = analyze_compound(message).to_dict()
+        self.service.flow_context["_mark_compound"] = analyze_compound(intent_text).to_dict()
 
         if getattr(settings, "ENABLE_MARK_INTELLIGENCE_PIPELINE", False) and not getattr(
             settings, "CHAT_SKIP_INTELLIGENCE_SNAPSHOT", False
         ):
             from ..intelligence.sentiment_service import analyze_user_message_intelligence
 
-            snap = analyze_user_message_intelligence(message)
+            snap = analyze_user_message_intelligence(raw_message)
             if snap:
                 self.service.flow_context["_intelligence_sentiment"] = snap
 
-        message_stripped = message.strip().lower()
-        strong_intent = self.service._detect_strong_intent(message)
-        intent = self._resolve_intent(message, message_stripped, strong_intent)
+        message_stripped = intent_text.strip().lower()
+        strong_intent = self.service._detect_strong_intent(intent_text)
+        intent = self._resolve_intent(intent_text, message_stripped, strong_intent)
 
-        if not self.service.current_flow and self.service._is_greeting(message):
+        if not self.service.current_flow and self.service._is_greeting(intent_text):
             if not self.service.flow_context.get("has_greeted"):
                 intent = "greeting"
 
@@ -67,12 +160,12 @@ class ConversationOrchestrator:
             # seconds) and is redundant here, since the HR-persisted sentiment is
             # already lexicon (CHAT_SYNC_LEXICON_SENTIMENT) and this value only
             # drives conversation-mode detection.
-            sentiment_result = self.service.sentiment_service.analyze_lexicon_only(message)
+            sentiment_result = self.service.sentiment_service.analyze_lexicon_only(raw_message)
         else:
-            sentiment_result = self.service.sentiment_service.analyze(message)
+            sentiment_result = self.service.sentiment_service.analyze(raw_message)
         sentiment = sentiment_result.get("sentiment", "neutral")
 
-        mode = detect_conversation_mode(intent=intent, sentiment=sentiment, message=message)
+        mode = detect_conversation_mode(intent=intent, sentiment=sentiment, message=intent_text)
         if self.service.current_flow in {"ticket", "leave_request"} or (
             self.service.current_flow in self.flow_manager.SLOT_FLOWS
         ):
@@ -86,9 +179,18 @@ class ConversationOrchestrator:
                 self.service.current_flow = flow_name
                 self.service.flow_context["pending_intent"] = intent
 
-        response_text = self._dispatch(message=message, intent=intent, sentiment=sentiment, mode=mode)
+        from ..advisors import ADVISORS, route_advisor
+
+        self._decision = route_advisor(intent_text, intent, self.service.current_flow)
+        self.service._advisor_hint = ADVISORS[self._decision.advisor].prompt_hint
+        self._reply_kind = "structured"
+        dispatch_msg = (
+            intent_text if intent in {"reminder", "email_draft", "appreciation", "help_request"} else message
+        )
+        response_text = self._dispatch(message=dispatch_msg, intent=intent, sentiment=sentiment, mode=mode)
+        free_chat = self._reply_kind == "free"
         response_text = self._apply_multi_agent_layers(
-            message=message,
+            message=raw_message,
             intent=intent,
             sentiment=sentiment,
             primary_reply=response_text,
@@ -99,24 +201,37 @@ class ConversationOrchestrator:
             ack = self.service._build_intent_switch_ack(switch_from, switch_to)
             response_text = f"{ack} {response_text}"
 
-        if not _fast and intent not in ["policy_query", "benefits_question"]:
+        if reply_lang != "en":
+            # Fixed (deterministic) replies are translated from the catalogue; a hit means
+            # the reply is a template, not free model text.
+            from .i18n_catalog import localize_reply
+
+            localized = localize_reply(response_text, reply_lang)
+            if localized != response_text:
+                response_text, free_chat = localized, False
+
+        # Opt-in (CHAT_COMPRESS_REPLIES) and only for free model chat: it must never
+        # rewrite deterministic replies, flow prompts or grounded policy answers.
+        if free_chat and getattr(settings, "CHAT_COMPRESS_REPLIES", False):
             response_text = self.service._compress_response(response_text, intent, sentiment)
 
         response_text = self.service._finalize_response(
             response_text,
             intent,
             sentiment,
-            mode,
-            source_message=message,
+            # Non-English free replies must not get the English empathy prefix.
+            "chat" if (reply_lang != "en" and free_chat and mode == "support") else mode,
+            source_message=raw_message,
+            free_chat=free_chat,
         )
         response_text = self.service._deduplicate_response(response_text)
 
         self.service.previous_intent = intent
-        self.service._update_conversation_state(intent, message)
-        self.service._update_memory(message, intent, sentiment)
+        self.service._update_conversation_state(intent, intent_text)
+        self.service._update_memory(raw_message, intent, sentiment)
         self.service._save_flow_state()
 
-        health_result = detect_health_keywords(message)
+        health_result = detect_health_keywords(intent_text if intent_text != raw_message else raw_message)
 
         context_payload = dict(self.service.user_context)
         context_payload["conversation_mode"] = mode
@@ -131,6 +246,116 @@ class ConversationOrchestrator:
             "context": context_payload,
             "flow_metadata": flow_metadata,
             "health_detected": health_result,
+        }
+
+    _CANCEL_RE = re.compile(
+        r"^\W*(?:please\s+)?(?:cancel(?:\s+(?:this|that|it|the request|everything))?|stop|abort|never\s*mind|"
+        r"forget\s+it|start\s+over|reset|quit\s+this|drop\s+it|leave\s+it)(?:\s+please)?\W*$",
+        re.IGNORECASE,
+    )
+
+    def _maybe_cancel_flow(self, message: str) -> Optional[Dict[str, Any]]:
+        """Escape hatch: "cancel" / "never mind" / "start over" abandons the active flow."""
+        if not self.service.current_flow or not self._CANCEL_RE.match(message or ""):
+            return None
+        flow = self.service.current_flow
+        self.service._reset_flow()
+        context_payload = dict(self.service.user_context)
+        context_payload["active_flow"] = None
+        return {
+            "response": f"Okay, I've cancelled that {flow.replace('_', ' ')}. Nothing was submitted. What else can I help with?",
+            "intent": "general_query",
+            "sentiment": "neutral",
+            "conversation_state": "active",
+            "context": context_payload,
+            "flow_metadata": self._build_flow_metadata(intent="general_query"),
+            "health_detected": None,
+        }
+
+    #: Slots where a repeated non-answer should not trap the user: after two repeats we
+    #: record "not specified" and move on instead of asking the same question forever.
+    _OPTIONAL_TEXT_SLOTS = {"against", "reason", "description", "purpose", "topic", "details"}
+
+    def _break_slot_loop(self, flow_name: str, contract: Dict[str, Any], next_step: str, last_question: Optional[str]) -> str:
+        """Track consecutive identical questions; relax optional slots after 2, hint on any."""
+        ctx = self.service.flow_context
+        repeats = ctx.get("_slot_repeats") or {}
+        if next_step == last_question and next_step != "done":
+            count = int(repeats.get(next_step, 0)) + 1
+        else:
+            count = 0
+        ctx["_slot_repeats"] = {next_step: count} if count else {}
+        if count >= 2 and next_step in self._OPTIONAL_TEXT_SLOTS:
+            contract["data"][next_step] = "Not specified"
+            ctx["_slot_repeats"] = {}
+            return self.flow_manager.next_step(
+                flow_name, contract["data"], ctx, last_question=None
+            )
+        return next_step
+
+    def _loop_hint(self, next_step: str) -> str:
+        repeats = self.service.flow_context.get("_slot_repeats") or {}
+        if repeats.get(next_step, 0) >= 1:
+            return " (Say 'cancel' any time to stop.)"
+        return ""
+
+    def _maybe_handle_hr_handoff(self, message: str) -> Optional[Dict[str, Any]]:
+        """Follow-up to "Would you like me to raise this with HR?" after an unanswered policy question."""
+        key = self.service.HR_HANDOFF_KEY
+        pending = self.service.flow_context.get(key)
+        if not pending:
+            return None
+        self.service.flow_context.pop(key, None)
+        choice = self.service._parse_yes_no(message)
+        if choice is None:
+            self.service._save_flow_state()
+            return None  # user moved on; process normally
+        text = (
+            self.service._complete_hr_handoff(pending)
+            if choice
+            else "No problem. If you change your mind, just ask me again."
+        )
+        self.service.previous_intent = "policy_query"
+        self.service._save_flow_state()
+        context_payload = dict(self.service.user_context)
+        context_payload["active_flow"] = self.service.current_flow
+        return {
+            "response": text,
+            "intent": "policy_query",
+            "sentiment": "neutral",
+            "conversation_state": self.service.conversation_state,
+            "context": context_payload,
+            "flow_metadata": self._build_flow_metadata(intent="policy_query"),
+            "health_detected": None,
+        }
+
+    def _crisis_turn(self, message: str) -> Dict[str, Any]:
+        from ..safety.crisis import handle_crisis_turn
+
+        outcome = handle_crisis_turn(
+            self.service.db,
+            self.service.user_id,
+            message,
+            channel=getattr(self.service, "channel", "chat"),
+            language=self._reply_language,
+        )
+        self.service.conversation_mode = "support"
+        self.service.flow_context["conversation_mode"] = "support"
+        self.service.previous_intent = outcome["intent"]
+        self.service.conversation_state = "support_mode"
+        self.service._save_flow_state()
+        context_payload = dict(self.service.user_context)
+        context_payload["conversation_mode"] = "support"
+        context_payload["active_flow"] = self.service.current_flow
+        return {
+            "response": outcome["response"],
+            "intent": outcome["intent"],
+            "sentiment": "negative",
+            "conversation_state": "support_mode",
+            "context": context_payload,
+            "flow_metadata": self._build_flow_metadata(intent=outcome["intent"]),
+            "health_detected": None,
+            "crisis": True,
         }
 
     def _resolve_intent(self, message: str, message_stripped: str, strong_intent: Optional[str]) -> str:
@@ -202,6 +427,12 @@ class ConversationOrchestrator:
             if self.service.flow_context.get("has_greeted"):
                 return "What can I help you with?"
             self.service.flow_context["has_greeted"] = True
+            if self._reply_language != "en":
+                from .i18n_catalog import GREETINGS
+
+                kind = "support" if (sentiment == "negative" or mode == "support") else "neutral"
+                return GREETINGS[kind].get(self._reply_language) or self.service._handle_greeting(sentiment, mode)
+            self._reply_kind = "free"
             return self.service._handle_greeting(sentiment, mode)
         if intent == "resignation_support":
             return self.service._handle_resignation_support(message)
@@ -211,10 +442,17 @@ class ConversationOrchestrator:
             return self.service._handle_reminder(message)
         if intent == "help_request":
             return self.service._handle_help_request(message)
-        if intent == "policy_query":
-            return self.service._handle_policy_query(message)
-        if intent == "benefits_question":
-            return self.service._handle_benefits_query(message)
+        if intent in ("policy_query", "benefits_question"):
+            reply = (
+                self.service._handle_policy_query(message)
+                if intent == "policy_query"
+                else self.service._handle_benefits_query(message)
+            )
+            # A policy answer is one-shot: leave no sticky "policy flow" behind that
+            # would route every later message back to the policy handler.
+            self.service.current_flow = None
+            self.service.flow_context.pop("pending_intent", None)
+            return reply
         if intent == "email_draft":
             return self.service._handle_email_draft(message)
         if intent == "appreciation":
@@ -222,6 +460,7 @@ class ConversationOrchestrator:
         if intent == "escalate_ticket":
             return self.service._handle_escalate_ticket()
         if intent == "emotional":
+            self._reply_kind = "free"
             return self.service._handle_emotional(message, sentiment)
 
         if intent == "general_query":
@@ -236,6 +475,14 @@ class ConversationOrchestrator:
             fast = self.service._try_fast_intent_reply(message)
             if fast:
                 return fast
+            from ..advisors.handlers import DATA_HANDLERS
+
+            kb_answer = self.service._kb_first_answer(message)
+            if kb_answer:
+                return kb_answer
+            handler = DATA_HANDLERS.get(self._decision.advisor if self._decision else "")
+            if handler is not None:
+                return handler(self.service, message)
 
         faq_answer = self.service.detect_faq(message)
         if faq_answer:
@@ -320,6 +567,7 @@ class ConversationOrchestrator:
                 next_step = self.flow_manager.next_step(
                     flow_name, contract["data"], self.service.flow_context, last_question=last_question
                 )
+            next_step = self._break_slot_loop(flow_name, contract, next_step, last_question)
             contract["step"] = next_step
             contract["completed"] = False
             self.service.flow_context["state_contract"] = contract
@@ -342,7 +590,7 @@ class ConversationOrchestrator:
                     )
 
             self.service.flow_context["last_question"] = next_step
-            return self.flow_manager.prompt_for_step(flow_name, next_step, contract["data"])
+            return self.flow_manager.prompt_for_step(flow_name, next_step, contract["data"]) + self._loop_hint(next_step)
 
         self.service.flow_context["pending_intent"] = "ticket_create"
         contract_model = FlowStateContract.from_state(
@@ -361,6 +609,14 @@ class ConversationOrchestrator:
                 return "No problem — tell me what to change, or say when you're ready to send it."
 
         extracted = self.service.entity_extractor.extract_ticket_entities(message)
+        # Model-free answer to the question just asked (e.g. "Rahul Verma" for "against").
+        from ..entity_extractor import EntityExtractor
+
+        for key, value in EntityExtractor._heuristic_ticket_entities(
+            message, self.service.flow_context.get("last_question")
+        ).items():
+            if value is not None and extracted.get(key) is None:
+                extracted[key] = value
         derived: Dict[str, Any] = {}
         message_lower = message.lower()
 
@@ -406,6 +662,7 @@ class ConversationOrchestrator:
             next_step = self.flow_manager.next_step(
                 flow_name, contract["data"], self.service.flow_context, last_question=last_question
             )
+        next_step = self._break_slot_loop(flow_name, contract, next_step, last_question)
         contract["step"] = next_step
         contract["completed"] = False
 
@@ -414,7 +671,7 @@ class ConversationOrchestrator:
 
         self.service.flow_context["state_contract"] = contract
         self.service.flow_context["last_question"] = next_step
-        return self.flow_manager.prompt_for_step(flow_name, next_step, contract["data"])
+        return self.flow_manager.prompt_for_step(flow_name, next_step, contract["data"]) + self._loop_hint(next_step)
 
     #: Validation errors that should re-ask a slot instead of advancing the flow.
     _SLOT_ERROR_STEPS = {
@@ -476,11 +733,12 @@ class ConversationOrchestrator:
         next_step = self.flow_manager.next_step(
             flow_name, contract["data"], self.service.flow_context, last_question=last_question
         )
+        next_step = self._break_slot_loop(flow_name, contract, next_step, last_question)
         contract["step"] = next_step
         contract["completed"] = False
         self.service.flow_context["state_contract"] = contract
         self.service.flow_context["last_question"] = next_step
-        return self.flow_manager.prompt_for_step(flow_name, next_step, contract["data"])
+        return self.flow_manager.prompt_for_step(flow_name, next_step, contract["data"]) + self._loop_hint(next_step)
 
     def _apply_multi_agent_layers(
         self,

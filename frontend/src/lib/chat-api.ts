@@ -1,5 +1,5 @@
 import type { AuthSession } from "@/contexts/AuthContext";
-import type { FlowMetadata } from "@/types/chat";
+import type { AdvisorInfo, FlowMetadata } from "@/types/chat";
 import { getReporterEmployeeId, upsertLocalTicket } from "@/lib/ticket-store";
 
 interface BackendUnifiedChatResponse {
@@ -11,6 +11,8 @@ interface BackendUnifiedChatResponse {
   conversation_state?: Record<string, unknown>;
   flow_metadata?: FlowMetadata | null;
   completed?: boolean;
+  advisor?: AdvisorInfo | null;
+  language?: string | null;
 }
 
 export interface ChatBridgeResponse {
@@ -23,6 +25,8 @@ export interface ChatBridgeResponse {
     conversationState?: Record<string, unknown>;
     flowMetadata?: FlowMetadata | null;
     completed?: boolean;
+    advisor?: AdvisorInfo;
+    language?: string;
   };
 }
 
@@ -256,6 +260,8 @@ export async function requestChatReply(
       conversationState: data.conversation_state,
       flowMetadata: normalizeFlowMetadata(data.flow_metadata),
       completed: Boolean(data.completed),
+      advisor: data.advisor?.key ? data.advisor : undefined,
+      language: data.language ? String(data.language) : undefined,
     },
   });
 
@@ -344,6 +350,8 @@ export async function requestChatReply(
             conversationState: (donePayload.conversation_state as Record<string, unknown>) || undefined,
             flowMetadata: normalizeFlowMetadata(donePayload.flow_metadata),
             completed: Boolean(donePayload.completed),
+            advisor: (donePayload.advisor as AdvisorInfo | undefined)?.key ? (donePayload.advisor as AdvisorInfo) : undefined,
+            language: donePayload.language ? String(donePayload.language) : undefined,
           },
         },
       };

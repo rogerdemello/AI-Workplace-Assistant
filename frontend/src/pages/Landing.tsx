@@ -1,10 +1,14 @@
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import { useAuth, getDefaultRouteForRole } from "@/contexts/AuthContext";
 import { motion } from "framer-motion";
 import { ArrowRight, Sparkles, MessageSquare, ShieldCheck, Zap, HeartHandshake } from "lucide-react";
 import { useChat } from "@/contexts/ChatContext";
 
 export default function Landing() {
   const { open } = useChat();
+  const { session } = useAuth();
+  const nav = useNavigate();
+  const tryMark = () => (session ? open() : nav("/login"));
 
   return (
     <div className="min-h-screen bg-background text-foreground overflow-x-hidden">
@@ -39,7 +43,7 @@ export default function Landing() {
             className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-card border border-border text-xs text-muted-foreground mb-8 shadow-soft"
           >
             <span className="size-1.5 rounded-full bg-emerald animate-pulse-soft" />
-            Now in private beta with 40+ teams
+            AI-native HR, built for people who care
           </motion.div>
 
           <motion.h1
@@ -64,13 +68,13 @@ export default function Landing() {
             transition={{ duration: 0.7, delay: 0.25 }}
             className="mt-10 flex flex-wrap items-center justify-center gap-3"
           >
-            <button onClick={open} className="group inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-ink text-primary-foreground text-sm font-medium shadow-elevated hover:scale-[1.02] transition-transform">
+            <button onClick={tryMark} className="group inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-ink text-primary-foreground text-sm font-medium shadow-elevated hover:scale-[1.02] transition-transform">
               <MessageSquare className="size-4" />
               Try MARK now
               <ArrowRight className="size-4 group-hover:translate-x-0.5 transition-transform" />
             </button>
-            <Link to="/dashboard" className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-card border border-border text-sm hover:border-foreground/30 transition-colors">
-              See HR view
+            <Link to={session ? getDefaultRouteForRole(session.role) : "/login"} className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-card border border-border text-sm hover:border-foreground/30 transition-colors">
+              {session ? "Open my workspace" : "Sign in"}
             </Link>
           </motion.div>
 

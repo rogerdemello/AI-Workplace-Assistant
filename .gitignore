@@ -102,3 +102,5 @@ docker-compose.prod.yml
 *.cache
 .claude/
 .github/
+
+backend/uploads/

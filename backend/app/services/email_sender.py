@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ..config import live_setting
 import os
 import smtplib
 from email.message import EmailMessage
@@ -11,12 +12,12 @@ class EmailSenderError(RuntimeError):
 
 
 def _smtp_config() -> tuple[str, int, str, str, str, bool]:
-    host = os.getenv("SMTP_HOST", "").strip()
-    port = int(os.getenv("SMTP_PORT", "587"))
-    username = os.getenv("SMTP_USERNAME", "").strip()
-    password = os.getenv("SMTP_PASSWORD", "").strip()
-    from_email = os.getenv("SMTP_FROM_EMAIL", username).strip()
-    use_tls = os.getenv("SMTP_USE_TLS", "true").lower() in ("1", "true", "yes")
+    host = live_setting("SMTP_HOST").strip()
+    port = int(live_setting("SMTP_PORT"))
+    username = live_setting("SMTP_USERNAME").strip()
+    password = live_setting("SMTP_PASSWORD").strip()
+    from_email = (live_setting("SMTP_FROM_EMAIL") or username).strip()
+    use_tls = live_setting("SMTP_USE_TLS")
     if not host or not from_email:
         raise EmailSenderError("SMTP is not configured. Set SMTP_HOST and SMTP_FROM_EMAIL.")
     return host, port, username, password, from_email, use_tls

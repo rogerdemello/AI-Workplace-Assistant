@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import asyncio
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -26,6 +27,8 @@ from ...services.automation_rules import AutomationRulesService
 from ...services.tickets.ticket_action_service import TicketActionService
 from ...services.realtime_bus import realtime_bus
 from ...services.v2.whatsapp_notify import notify_ticket_update
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
 
@@ -88,6 +91,43 @@ def enrich_ticket_response(ticket, service: TicketService) -> dict:
     return response
 
 
+def scrub_ticket_actor(ticket, sender_id):
+    """Return ``sender_id`` unless it would identify an anonymous ticket's reporter."""
+    if getattr(ticket, "is_anonymous", False) and sender_id is not None and sender_id == ticket.user_id:
+        return None
+    return sender_id
+
+
+def _scrub_messages(ticket, messages) -> list:
+    out = []
+    for m in messages:
+        out.append(
+            {
+                "id": m.id,
+                "ticket_id": m.ticket_id,
+                "sender_id": scrub_ticket_actor(ticket, m.sender_id),
+                "message_text": m.message_text,
+                "is_internal": bool(m.is_internal),
+                "created_at": m.created_at,
+            }
+        )
+    return out
+
+
+def _require_valid_assignee(db: Session, assignee_id: Optional[UUID]) -> None:
+    if assignee_id is None:
+        return
+    from ...models.user import UserRole, UserStatus
+    row = (
+        db.query(User)
+        .filter(User.id == assignee_id, User.status == UserStatus.active)
+        .filter(User.role.in_([UserRole.hr, UserRole.admin]))
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=422, detail="Assignee must be an active HR/Admin user")
+
+
 def _log_ticket_action(db: Session, ticket_id: UUID, actor_id: UUID | None, action_type: str, details: str | None = None) -> None:
     try:
         db.add(TicketActionLog(ticket_id=ticket_id, actor_id=actor_id, action_type=action_type, details=details))
@@ -119,6 +159,14 @@ def _notify_hr(
         db.commit()
     except Exception:
         db.rollback()
+
+
+def _fire_webhooks(db: Session, event_type: str, payload: dict) -> None:
+    try:
+        from ...services import webhook_service
+        webhook_service.trigger_webhooks(db=db, event_type=event_type, payload=payload)
+    except Exception:
+        logger.warning("Webhook dispatch failed for %s", event_type, exc_info=True)
 
 
 def _publish_hr_realtime(event_type: str, payload: dict) -> None:
@@ -172,12 +220,22 @@ def create_ticket(
             "hr_ticket_created",
             {
                 "ticket_id": str(new_ticket.id),
-                "user_id": str(new_ticket.user_id),
+                "user_id": None if getattr(new_ticket, "is_anonymous", False) else str(new_ticket.user_id),
                 "priority": str(new_ticket.priority.value if hasattr(new_ticket.priority, "value") else new_ticket.priority),
                 "category": str(new_ticket.category),
             },
         )
 
+    if is_new:
+        _fire_webhooks(
+            service.db,
+            "ticket_created",
+            {
+                "ticket_id": str(new_ticket.id),
+                "category": str(new_ticket.category),
+                "priority": str(getattr(new_ticket.priority, "value", new_ticket.priority)),
+            },
+        )
     try:
         event_bus.publish(
             DomainEvent(
@@ -271,6 +329,8 @@ def bulk_update_tickets(
     if not get_feature_flags().enable_ticket_bulk_actions:
         raise HTTPException(status_code=503, detail="Bulk ticket actions are disabled")
 
+    _require_valid_assignee(service.db, payload.assigned_to)
+
     updated = action_service.bulk_update(
         ticket_ids=payload.ticket_ids,
         status=payload.status,
@@ -291,6 +351,7 @@ def assign_ticket(
     if current_user.role not in ["hr", "admin"]:
         raise HTTPException(status_code=403, detail="Only HR/Admin can assign tickets")
 
+    _require_valid_assignee(service.db, payload.assignee_id)
     ticket = action_service.assign_ticket(ticket_id=ticket_id, assignee_id=payload.assignee_id)
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
@@ -413,6 +474,11 @@ def schedule_ticket_checkin(
     ticket = service.get_ticket(ticket_id, current_user.id, is_hr=True)
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
+    if ticket.is_anonymous:
+        raise HTTPException(
+            status_code=409,
+            detail="Check-ins cannot be scheduled for anonymous tickets (would identify the reporter)",
+        )
 
     action = HRAction(
         employee_id=ticket.user_id,
@@ -558,6 +624,7 @@ def close_ticket(
     except Exception:
         service.db.rollback()
     _publish_hr_realtime("hr_ticket_closed", {"ticket_id": str(ticket.id)})
+    _fire_webhooks(service.db, "ticket_resolved", {"ticket_id": str(ticket.id), "category": str(ticket.category)})
     try:
         preview = (ticket.query or "")[:120]
         notify_ticket_update(
@@ -595,12 +662,31 @@ def update_ticket(
     previous_status = (
         existing.status.value if existing and hasattr(existing.status, "value") else str(existing.status) if existing else None
     )
+    if is_hr:
+        _require_valid_assignee(service.db, ticket_update.assigned_to)
+    new_status = ticket_update.status
+    new_priority = ticket_update.priority
+    if not is_hr and existing is not None:
+        # Employees must not downgrade priority, stop the SLA clock or reassign.
+        if new_priority is not None or ticket_update.assigned_to is not None:
+            raise HTTPException(status_code=403, detail="Only HR/Admin can change priority or assignee")
+        if new_status is not None:
+            cur = existing.status
+            allowed = (
+                (new_status == TicketStatus.closed and cur in (TicketStatus.open, TicketStatus.in_progress))
+                or (new_status == TicketStatus.open and cur in (TicketStatus.resolved, TicketStatus.closed))
+            )
+            if new_status != cur and not allowed:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Employees may only cancel or reopen their own tickets",
+                )
     ticket = service.update_ticket(
         ticket_id=ticket_id,
         user_id=current_user.id,
         is_hr=is_hr,
-        status=ticket_update.status,
-        priority=ticket_update.priority,
+        status=new_status,
+        priority=new_priority,
         assigned_to=ticket_update.assigned_to
     )
     if not ticket:
@@ -627,8 +713,11 @@ def list_ticket_messages(
 ):
     is_hr = current_user.role in ["hr", "admin"]
     messages = service.list_messages(ticket_id, current_user.id, is_hr)
-    if not messages and not service.get_ticket(ticket_id, current_user.id, is_hr):
+    ticket = service.get_ticket(ticket_id, current_user.id, is_hr)
+    if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
+    if is_hr:
+        return _scrub_messages(ticket, messages)
     return messages
 
 
@@ -660,7 +749,9 @@ def list_related_tickets(
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    related = service.list_related_tickets(ticket=ticket, limit=8)
+    if ticket.is_anonymous:
+        return []
+    related = [r for r in service.list_related_tickets(ticket=ticket, limit=8) if not r.is_anonymous]
     return [enrich_ticket_response(row, service) for row in related]
 
 
@@ -811,7 +902,7 @@ def get_ticket_ai_summary(
 
     if not summary_text:
         summary_text = (
-            f"{ticket.category.title()} ticket at {ticket.priority} priority — "
+            f"{ticket.category.title()} ticket at {getattr(ticket.priority, 'value', ticket.priority)} priority — "
             f"{body[:160].rstrip()}. "
             f"{'Awaiting first HR response.' if not thread_lines else 'See thread for the latest context.'}"
         )
@@ -846,6 +937,15 @@ def get_ticket_sentiment_history(
         raise HTTPException(status_code=404, detail="Ticket not found")
 
     since = ticket.created_at or (datetime.utcnow() - timedelta(days=14))
+    if ticket.is_anonymous:
+        # The reporter's day-by-day sentiment identifies them by behaviour.
+        return {
+            "ticket_id": str(ticket_id),
+            "user_id": None,
+            "since": since.isoformat(),
+            "points": [],
+            "anonymous": True,
+        }
     day = func.date(SentimentLog.created_at).label("day")
     rows = (
         service.db.query(day, func.avg(SentimentLog.score).label("avg_score"), func.count(SentimentLog.id).label("n"))

@@ -46,6 +46,10 @@ AUDITED_PATH_PREFIXES = (
     "/api/v1/integrations",
     "/api/v1/webhooks",
     "/api/v1/sso",
+    "/api/v1/email",
+    "/api/v1/users",
+    "/api/v1/rooms",
+    "/api/v1/departments",
     "/hr/",
 )
 

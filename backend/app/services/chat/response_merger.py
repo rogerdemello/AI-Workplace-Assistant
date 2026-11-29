@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Iterable, List
 
 from ...middleware.security import mask_pii
@@ -38,39 +39,27 @@ def merge_supplementary(base_reply: str, results: Iterable[AgentResult], *, orig
     pre = " ".join(prefixes).strip()
     suf = " ".join(suffixes).strip()
 
+    # The primary reply is the answer and is NEVER trimmed, reordered or dropped.
+    # Overlays only wrap it, and an overlay that merely repeats it is skipped.
+    if pre and core.lower().startswith(pre.lower()[: min(20, len(pre))]):
+        pre = ""
+    if suf and suf.lower() in core.lower():
+        suf = ""
     parts = [p for p in [pre, core, suf] if p]
     if not parts:
         return ""
-    merged = " ".join(parts)
-
-    # Light dedupe if prefix repeats the start of core
-    if pre and core.lower().startswith(pre.lower()[: min(20, len(pre))]):
-        merged = " ".join([core, suf]).strip() if suf else core
-
-    return _normalize_human_response(merged.strip())
+    return _collapse_repeated_sentences("\n".join(parts))
 
 
-def _normalize_human_response(text: str) -> str:
-    """Keep final response concise, natural, and non-repetitive."""
-    if not text:
-        return ""
-
-    # Dedupe repeated sentences while preserving order.
-    seen: set[str] = set()
-    sentences: List[str] = []
-    for raw in text.replace("\n", " ").split("."):
-        s = raw.strip()
-        if not s:
-            continue
-        key = s.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        sentences.append(s + ".")
-
-    if not sentences:
-        return ""
-
-    # 1-3 short lines max, as a single-assistant voice.
-    lines = sentences[:3]
-    return "\n".join(lines).strip()
+def _collapse_repeated_sentences(text: str) -> str:
+    """Drop immediately repeated identical sentences; leaves structure/newlines alone."""
+    out_lines = []
+    for line in text.split("\n"):
+        pieces = re.split(r"(?<=[.!?])\s+", line)
+        kept = []
+        for piece in pieces:
+            if kept and piece.strip().lower() == kept[-1].strip().lower():
+                continue
+            kept.append(piece)
+        out_lines.append(" ".join(kept))
+    return "\n".join(out_lines).strip()

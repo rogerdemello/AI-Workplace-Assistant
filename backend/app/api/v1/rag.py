@@ -13,7 +13,7 @@ from ...auth import get_current_user, require_roles
 from ...models.user import User
 from ...models.document import Document
 from ...services.rag_ingest import RAGIngestService
-from ...services.rag_retrieve import RAGRetrieveService
+from ...services.rag_retrieve import RAGRetrieveService, invalidate_rag_cache
 from ...services.rag import RAGOrchestrator
 
 router = APIRouter(prefix="/rag", tags=["rag"])
@@ -30,13 +30,14 @@ async def upload_document(
     if not title:
         title = file.filename
     
-    if not (file.filename.endswith('.pdf') or file.filename.endswith('.docx')):
+    if not (file.filename or '').lower().endswith(('.pdf', '.docx', '.txt', '.md')):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Only PDF and DOCX files are supported"
+            detail="Only PDF, DOCX, TXT and Markdown files are supported"
         )
     
-    with tempfile.NamedTemporaryFile(delete=False, suffix=file.filename) as tmp:
+    suffix = os.path.splitext(file.filename)[1].lower()
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         content = await file.read()
         tmp.write(content)
         tmp_path = tmp.name
@@ -57,9 +58,10 @@ async def upload_document(
             detail=str(e)
         )
     except Exception as e:
+        logger.exception("Document processing failed")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process document: {str(e)}"
+            detail="Failed to process document"
         )
     finally:
         os.unlink(tmp_path)
@@ -121,6 +123,7 @@ def set_document_active_state(
     document.is_active = is_active
     db.commit()
     db.refresh(document)
+    invalidate_rag_cache()
     return DocumentDetailResponse(
         id=document.id,
         title=document.title,
@@ -143,6 +146,7 @@ def delete_document(
 
     db.delete(document)
     db.commit()
+    invalidate_rag_cache()
     return {"ok": True}
 
 
@@ -150,7 +154,7 @@ def delete_document(
 def search_documents(
     query: str = Query(..., min_length=1, description="Search query"),
     top_k: int = Query(3, ge=1, le=20, description="Maximum number of results"),
-    threshold: float = Query(0.7, ge=0.0, le=1.0, description="Minimum similarity threshold"),
+    threshold: Optional[float] = Query(None, ge=0.0, le=1.0, description="Minimum similarity threshold (default: RAG_MIN_SCORE)"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -172,7 +176,7 @@ def search_documents(
         logger.exception("RAG search failed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Policy knowledge base is temporarily unavailable: {exc}",
+            detail="Policy knowledge base is temporarily unavailable",
         ) from exc
     
     return {
@@ -215,5 +219,5 @@ def search_with_answer(
             "citations": [],
             "sources": [],
             "source": "fallback",
-            "error": str(exc),
+            "error": "rag_unavailable",
         }

@@ -9,11 +9,11 @@ from contextlib import asynccontextmanager
 import asyncio
 from typing import Optional
 
-from .config import settings, validate_security_settings
+from .config import settings, validate_security_settings, live_setting, allowed_frontend_origins, DEFAULT_CORS_ORIGINS
 from .core import metrics
 from .core.feature_flags import get_feature_flags
 from .core.observability import init_sentry
-from .core.schema_audit import audit_schema
+from .core.schema_audit import audit_schema, schema_status
 from .auth import require_roles
 from .models.user import User
 from .database import engine, Base, SessionLocal
@@ -64,6 +64,9 @@ from .api.v1.workplace import router as workplace_router
 from .api.v1.webhooks import router as webhooks_router
 from .api.v1.sso import router as sso_router
 from .api.v1.whatsapp import router as whatsapp_link_router
+from .api.v1.departments import router as departments_router
+from .api.v1.language import router as language_router
+from .api.v1.data_assist import router as data_assist_router
 from .routes import hr_auth as hr_auth_routes
 from .routes import hr_dashboard as hr_dashboard_routes
 from .routes import hr_tickets as hr_tickets_routes
@@ -97,9 +100,9 @@ async def _alert_background_loop() -> None:
     the API process keeps a tight event loop. Without a broker we fall back
     to running the scan in-process, identical to pre-Celery behaviour.
     """
-    if os.getenv("ENABLE_ALERT_BACKGROUND", "true").lower() not in ("1", "true", "yes"):
+    if not live_setting("ENABLE_ALERT_BACKGROUND"):
         return
-    interval = int(os.getenv("ALERT_SCAN_INTERVAL_SECONDS", "86400"))
+    interval = int(live_setting("ALERT_SCAN_INTERVAL_SECONDS"))
     await asyncio.sleep(20)
 
     from .workers.celery_app import enqueue
@@ -122,7 +125,7 @@ async def lifespan(app: FastAPI):
     # loudly at boot instead of quietly accepting forged sessions.
     validate_security_settings()
 
-    is_testing = os.getenv("TESTING", "0").lower() in ("1", "true", "yes")
+    is_testing = live_setting("TESTING")
     flags = get_feature_flags()
     
     if not settings.DATABASE_URL.startswith("sqlite"):
@@ -140,7 +143,7 @@ async def lifespan(app: FastAPI):
     #
     # Wrapped so a transient DB outage produces clear logs instead of a startup
     # crash — individual endpoints then surface 503s when the DB is needed.
-    force_create_all = os.getenv("DB_CREATE_ALL", "").lower() in ("1", "true", "yes")
+    force_create_all = live_setting("DB_CREATE_ALL")
     if settings.DATABASE_URL.startswith("sqlite") or force_create_all:
         try:
             Base.metadata.create_all(bind=engine)
@@ -166,7 +169,7 @@ async def lifespan(app: FastAPI):
         register_event_driven_analytics()
     
     alert_task: Optional[asyncio.Task] = None
-    if (not is_testing) and os.getenv("ENABLE_ALERT_BACKGROUND", "true").lower() in ("1", "true", "yes"):
+    if (not is_testing) and live_setting("ENABLE_ALERT_BACKGROUND"):
         alert_task = asyncio.create_task(_alert_background_loop())
 
     scheduler_started = False
@@ -213,12 +216,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 # CORS Configuration - Allow frontend origins.
 # Per-customer deployments set CORS_ALLOW_ORIGINS (comma-separated) to their real
 # frontend origin(s). Defaults cover local dev on both localhost and 127.0.0.1.
-_default_cors = [
-    "http://localhost:8080", "http://localhost:5173", "http://localhost:3000",
-    "http://127.0.0.1:8080", "http://127.0.0.1:5173", "http://127.0.0.1:3000",
-]
-_cors_env = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
-_cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()] if _cors_env else _default_cors
+_cors_origins = allowed_frontend_origins() if live_setting("CORS_ALLOW_ORIGINS").strip() else list(DEFAULT_CORS_ORIGINS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -327,6 +325,12 @@ async def readiness_probe():
         components["database"] = {"status": "error", "error": type(exc).__name__}
         overall_ok = False
 
+    # Schema — an empty database is fatal; pending migrations are reported as drift.
+    schema = schema_status(engine)
+    components["schema"] = {"status": schema["status"]}
+    if schema["status"] == "error":
+        overall_ok = False
+
     # Redis — optional
     try:
         from .cache import _redis_client
@@ -397,13 +401,16 @@ app.include_router(workplace_router, prefix="/api/v1")
 app.include_router(webhooks_router, prefix="/api/v1")
 app.include_router(sso_router, prefix="/api/v1")
 app.include_router(whatsapp_link_router, prefix="/api/v1")
+app.include_router(departments_router, prefix="/api/v1")
+app.include_router(language_router, prefix="/api/v1")
+app.include_router(data_assist_router, prefix="/api/v1")
 app.include_router(hr_auth_routes.router, prefix="/hr")
 app.include_router(hr_auth_routes.legacy_router, prefix="/api/v1")
 app.include_router(hr_dashboard_routes.router, prefix="/hr")
 app.include_router(hr_tickets_routes.router, prefix="/hr")
 app.include_router(hr_employees_routes.router, prefix="/hr")
 app.include_router(hr_employees_routes.legacy_router, prefix="/api/v1")
-app.include_router(hr_insights_routes.router, prefix="/hr")
+# /hr/insights was removed: it returned hard-coded strings (and 503 without Supabase).
 app.include_router(hr_actions_routes.router, prefix="/hr")
 
 

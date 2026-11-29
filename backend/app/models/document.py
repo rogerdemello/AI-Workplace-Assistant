@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, UUID, ForeignKey, DateTime, Boolean, Integer, Text
+from sqlalchemy import Column, String, UUID, ForeignKey, DateTime, Boolean, Integer, Text, JSON
 from sqlalchemy.orm import relationship
 import uuid
 from datetime import datetime
@@ -34,3 +34,26 @@ class DocumentChunk(Base):
     created_at = Column(DateTime, default=utcnow_naive)
     
     document = relationship("Document", back_populates="chunks")
+    embedding_row = relationship(
+        "DocumentChunkEmbedding",
+        uselist=False,
+        cascade="all, delete-orphan",
+        primaryjoin="DocumentChunk.id == DocumentChunkEmbedding.chunk_id",
+        foreign_keys="DocumentChunkEmbedding.chunk_id",
+    )
+
+
+class DocumentChunkEmbedding(Base):
+    """Persisted embedding vector for one chunk (computed at ingest, not per query)."""
+
+    __tablename__ = "document_chunk_embeddings"
+
+    chunk_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("document_chunks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    model = Column(String(128), nullable=True)
+    dimensions = Column(Integer, nullable=True)
+    vector = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=utcnow_naive)

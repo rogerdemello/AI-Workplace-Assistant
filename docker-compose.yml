@@ -11,6 +11,22 @@ services:
       timeout: 5s
       retries: 5
 
+  db:
+    # Opt-in local Postgres (profile "pg") so the stack can run against a real database:
+    #   docker compose --profile pg up -d db   then   DATABASE_URL=postgresql://postgres:markpg_local@localhost:5433/mark
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: markpg_local
+      POSTGRES_DB: mark
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mark"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    profiles: ["pg"]
+
   backend:
     build:
       context: ./backend

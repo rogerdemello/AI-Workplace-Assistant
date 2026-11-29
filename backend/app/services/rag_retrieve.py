@@ -7,19 +7,22 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 import logging
 
-from ..models.document import Document, DocumentChunk
+from ..models.document import Document, DocumentChunk, DocumentChunkEmbedding
 from ..ai_client import get_ai_client
-from ..cache import get_cached, set_cached
-from .hr_personality import FRIENDLY_SYSTEM_PROMPT
+from ..cache import get_cached, set_cached, invalidate_pattern
+from ..config import settings
 
-SIMILARITY_THRESHOLD = 0.7
+# Default blended-score gate. Callers may pass an explicit threshold; ``None`` means
+# "use settings.RAG_MIN_SCORE". The blended score is 0.7*cosine + 0.3*keyword, and the
+# keyword part is zeroed for chunks with no query-term overlap, so an unrelated chunk
+# cannot ride in on a high baseline cosine alone.
+SIMILARITY_THRESHOLD = 0.7  # legacy constant (API default); real default: RAG_MIN_SCORE
 TOP_K = 3
-CHUNK_CACHE_TTL = 3600
 RETRIEVAL_CACHE_TTL = 300
 KEYWORD_FALLBACK_THRESHOLD = 0.15
-# Cache chunk embeddings for a week. Chunk content is immutable per ingest
-# (chunks are recreated on re-upload), so the key is safe to keep cold.
-EMBEDDING_CACHE_TTL = 7 * 24 * 3600
+# Chunk text embedded per chunk (characters). Whole chunk, with a sane upper bound.
+EMBED_MAX_CHARS = 6000
+RAG_CACHE_PATTERN = "rag:*"
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,33 @@ _BM25_STOP_WORDS = {
     "on", "with", "at", "by", "from", "as", "into", "and", "or", "but",
     "if", "to", "this", "that", "these", "those", "it", "its",
 }
+
+
+# Words that appear in nearly every policy question and say nothing about the topic.
+_GENERIC_QUERY_WORDS = {
+    "policy", "policies", "company", "please", "tell", "know", "about", "need", "want",
+    "have", "get", "give", "show", "explain", "details", "information", "info", "rules",
+    "rule", "work", "employee", "employees", "hr",
+}
+
+
+def _jsonable(items: List[Dict]) -> List[Dict]:
+    out = []
+    for item in items:
+        copy = dict(item)
+        ts = copy.get("document_updated_at")
+        if hasattr(ts, "isoformat"):
+            copy["document_updated_at"] = ts.isoformat()
+        out.append(copy)
+    return out
+
+
+def invalidate_rag_cache() -> None:
+    """Drop every cached retrieval result. Call on upload / toggle / delete."""
+    try:
+        invalidate_pattern(RAG_CACHE_PATTERN)
+    except Exception:  # cache is best-effort
+        logger.debug("RAG cache invalidation skipped", exc_info=True)
 
 
 def _normalise_scores(scores: List[float]) -> List[float]:
@@ -59,55 +89,6 @@ def _bm25_tokenize(text: str) -> List[str]:
         if tok not in _BM25_STOP_WORDS
     ]
 
-FALLBACK_SUMMARIES = {
-    "leave": {
-        "category": "leave",
-        "summary": (
-            "Our leave policy provides paid time off for vacation, sick leave, and personal days. "
-            "Employees accrue leave based on tenure and role. Requests should be submitted through "
-            "the HR portal at least 48 hours in advance when possible. For extended medical leave, "
-            "please contact HR directly to discuss eligibility and documentation requirements."
-        ),
-    },
-    "harassment": {
-        "category": "complaint",
-        "summary": (
-            "We maintain a strict zero-tolerance policy toward harassment, discrimination, and bullying. "
-            "All reports are treated confidentially and investigated promptly by HR or a designated "
-            "ombuds person. Employees may report concerns anonymously through the ethics hotline or "
-            "directly to their manager or HR partner. Retaliation for reporting in good faith is prohibited."
-        ),
-    },
-    "remote": {
-        "category": "general",
-        "summary": (
-            "Our remote work policy supports flexible arrangements where role requirements allow. "
-            "Eligible employees may work remotely up to the agreed schedule with their manager. "
-            "Core collaboration hours and security protocols (VPN, device management) apply. "
-            "Please consult your manager or the HR portal for role-specific eligibility and expectations."
-        ),
-    },
-    "benefits": {
-        "category": "general",
-        "summary": (
-            "We offer a comprehensive benefits package including health, dental, and vision insurance, "
-            "retirement plans with employer matching, wellness stipends, and professional development "
-            "allowances. Enrollment periods and plan details are available on the HR portal. For questions "
-            "about coverage or claims, contact our benefits administrator or HR partner."
-        ),
-    },
-    "pto": {
-        "category": "leave",
-        "summary": (
-            "Paid Time Off (PTO) combines vacation, sick, and personal leave into a single bank. "
-            "Accrual rates vary by tenure and location. PTO requests should be submitted via the HR portal, "
-            "and managers are encouraged to approve requests that meet business needs. Unused PTO may be "
-            "subject to carryover or payout policies based on local regulations."
-        ),
-    },
-}
-
-
 class RAGRetrieveService:
     def __init__(self, db: Session, use_mock: bool = False):
         self.db = db
@@ -115,32 +96,30 @@ class RAGRetrieveService:
         self._chunk_cache = {}
     
     def _get_active_chunks(self) -> List[DocumentChunk]:
-        cache_key = "rag:active_chunks"
-        cached = get_cached(cache_key)
-        
-        if cached:
-            chunk_ids = cached
-            if chunk_ids:
-                return self.db.query(DocumentChunk).filter(
-                    DocumentChunk.id.in_(chunk_ids)
-                ).all()
-            return []
-        
-        chunks = self.db.query(DocumentChunk).join(Document).filter(
-            Document.is_active == True
-        ).all()
-        
-        chunk_ids = [str(c.id) for c in chunks]
-        set_cached(cache_key, chunk_ids, CHUNK_CACHE_TTL)
-        
-        return chunks
-    
+        # Read straight from the DB: toggling or deleting a document must take
+        # effect immediately (a cached id list used to keep serving deactivated
+        # documents for up to an hour).
+        return (
+            self.db.query(DocumentChunk)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .filter(Document.is_active == True)  # noqa: E712
+            .all()
+        )
+
+    def has_active_documents(self) -> bool:
+        return (
+            self.db.query(Document.id).filter(Document.is_active == True).first()  # noqa: E712
+            is not None
+        )
+
     def search(
         self,
         query: str,
         top_k: int = TOP_K,
-        threshold: float = SIMILARITY_THRESHOLD
+        threshold: Optional[float] = None,
     ) -> List[Dict]:
+        if threshold is None:
+            threshold = float(settings.RAG_MIN_SCORE)
         query_hash = hashlib.md5(f"{query}:{top_k}:{threshold}".encode("utf-8")).hexdigest()
         cache_key = f"rag:search:{query_hash}"
         cached_result = get_cached(cache_key)
@@ -148,9 +127,16 @@ class RAGRetrieveService:
         if cached_result is not None:
             return cached_result
 
+        chunks = self._get_active_chunks()
+        if not chunks:
+            return []
+
         query_embedding: Optional[List[float]] = None
         embedding_available = True
         try:
+            if settings.AI_USE_MOCK and not getattr(settings, "TESTING", False):
+                # Stub embeddings carry no semantics; rank on keywords alone in demo mode.
+                raise RuntimeError("AI_USE_MOCK: semantic embeddings unavailable")
             query_embedding = self.ai_client.embeddings(query)
         except Exception as exc:
             embedding_available = False
@@ -159,65 +145,65 @@ class RAGRetrieveService:
                 exc,
             )
 
-        chunks = self._get_active_chunks()
-        if not chunks:
-            set_cached(cache_key, [], RETRIEVAL_CACHE_TTL)
-            return []
-
-        # Build BM25 corpus from the current active chunks. The library is
-        # tiny and recomputation is cheap (chunks count is small), so building
-        # per query keeps the implementation simple and correct on edits.
         keyword_scores = self._bm25_scores(query, chunks)
-
-        # Normalise BM25 to 0..1 so the weighted sum with cosine similarity
-        # stays in a comparable range across queries.
-        #
-        # Min-max rather than divide-by-max: BM25 IDF goes negative when a term
-        # appears in every document, which is the norm on a small corpus. The
-        # old `s / max_kw if max_kw > 0` collapsed every score to zero in that
-        # case, so keyword fallback — the thing that rescues us when embeddings
-        # are down — silently returned nothing for small document sets.
         normalised_kw = _normalise_scores(keyword_scores)
+        query_terms = {t for t in _bm25_tokenize(query) if t not in _GENERIC_QUERY_WORDS}
 
         results = []
         for idx, chunk in enumerate(chunks):
+            chunk_terms = set(_bm25_tokenize(chunk.content))
+            overlap = len(query_terms & chunk_terms)
+            keyword_sim = normalised_kw[idx] if (overlap > 0 or not query_terms) else 0.0
+            if not query_terms:
+                keyword_sim = 0.0
+
             vector_sim = 0.0
             if embedding_available and query_embedding is not None:
                 chunk_embedding = self._get_chunk_embedding(chunk)
-                if chunk_embedding is not None:
+                if chunk_embedding is not None and len(chunk_embedding) == len(query_embedding):
                     vector_sim = self._cosine_similarity(query_embedding, chunk_embedding)
-
-            keyword_sim = normalised_kw[idx]
 
             similarity = (0.7 * vector_sim) + (0.3 * keyword_sim)
             if not embedding_available:
                 similarity = keyword_sim
 
             effective_threshold = threshold if embedding_available else min(threshold, KEYWORD_FALLBACK_THRESHOLD)
+            # Relevance gate: a chunk must share at least one topical term with the
+            # question, or be a very strong semantic match on its own.
+            if query_terms and overlap == 0 and vector_sim < 0.8:
+                continue
             if similarity >= effective_threshold:
+                doc = chunk.document
                 results.append({
                     "chunk_id": str(chunk.id),
                     "document_id": str(chunk.document_id),
-                    "document_title": chunk.document.title,
-                    "document_updated_at": chunk.document.updated_at,
+                    "document_title": doc.title,
+                    "document_updated_at": doc.updated_at,
                     "content": chunk.content,
                     "chunk_index": chunk.chunk_index,
                     "score": round(similarity, 4),
                     "vector_score": round(vector_sim, 4),
                     "keyword_score": round(keyword_sim, 4),
-                    "source": f"{chunk.document.title} (chunk {chunk.chunk_index + 1})"
+                    "source": f"{doc.title} (chunk {chunk.chunk_index + 1})"
                 })
 
         results.sort(key=lambda x: x["score"], reverse=True)
         final_results = results[:top_k]
 
-        set_cached(cache_key, final_results, RETRIEVAL_CACHE_TTL)
+        # Only cache hits: caching an empty answer would hide a document that is
+        # uploaded a moment later if invalidation is unavailable.
+        if final_results:
+            set_cached(cache_key, _jsonable(final_results), RETRIEVAL_CACHE_TTL)
 
         return final_results
 
     def _bm25_scores(self, query: str, chunks: List[DocumentChunk]) -> List[float]:
         """BM25 score per chunk for ``query``. Falls back to naive overlap if
         the optional ``rank_bm25`` package isn't installed."""
+        if len(chunks) < 20:
+            # BM25's IDF degenerates on tiny corpora (terms in half the docs score ~0 or
+            # negative), so rank small knowledge bases by term overlap instead.
+            return [self._keyword_similarity(query, chunk.content) for chunk in chunks]
         try:
             from rank_bm25 import BM25Okapi  # type: ignore
         except ImportError:
@@ -233,96 +219,43 @@ class RAGRetrieveService:
             return [0.0 for _ in chunks]
         return list(bm25.get_scores(query_tokens))
 
-    def _classify_query(self, query: str) -> str:
-        q = query.lower()
-        if any(word in q for word in ("leave", "vacation", "sick day", "time off", "pto")):
-            if "pto" in q or "paid time off" in q:
-                return "pto"
-            return "leave"
-        if any(word in q for word in ("harassment", "discrimination", "bullying", "complaint", "report")):
-            return "harassment"
-        if any(word in q for word in ("remote", "work from home", "wfh", "hybrid")):
-            return "remote"
-        if any(word in q for word in ("benefits", "insurance", "health", "dental", "retirement", "401k")):
-            return "benefits"
-        return "general"
-
-    def _get_fallback_summary(self, query: str) -> Dict[str, str]:
-        topic = self._classify_query(query)
-        return FALLBACK_SUMMARIES.get(topic, FALLBACK_SUMMARIES["general"])
-    
     def search_with_citations(self, query: str) -> Dict:
-        results = self.search(query)
+        """Grounded answer with citations (delegates to the RAG orchestrator)."""
+        from .rag.rag_orchestrator import RAGOrchestrator
 
-        if not results:
-            fallback = self._get_fallback_summary(query)
-            return {
-                "answer": fallback["summary"],
-                "citations": [],
-                "sources": [],
-                "fallback_summary": fallback,
-            }
+        return RAGOrchestrator(self.db, retrieve_service=self).ask(query)
 
-        context = "\n\n".join([
-            f"[Source {i+1}]: {r['content']}"
-            for i, r in enumerate(results)
-        ])
-
-        prompt = f"""Based on the following context, answer the user's question.
-If you cannot find the answer in the context, say so honestly.
-
-Context:
-{context}
-
-Question: {query}
-
-Answer:"""
-
-        response = self.ai_client.chat_completion(
-            messages=[
-                {
-                    "role": "system",
-                    "content": f"""{FRIENDLY_SYSTEM_PROMPT}
-
-When answering HR policy questions:
-- Be helpful and friendly
-- Always cite your sources using the format [Source N]
-- If the context doesn't have the answer, say so honestly and offer to help find the right person to ask"""
-                },
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.5,
-            max_tokens=500
-        )
-
-        answer = response["choices"][0]["message"]["content"]
-
-        citations = [r["source"] for r in results]
-
-        return {
-            "answer": answer,
-            "citations": citations,
-            "sources": results
-        }
-    
     def _get_chunk_embedding(self, chunk: DocumentChunk) -> Optional[List[float]]:
-        """Embedding for a chunk. Cached in Redis under the chunk's UUID so
-        we don't re-embed every chunk on every query — the original
-        implementation made an Azure OpenAI call per chunk per query, which is
-        prohibitively slow and expensive at any non-trivial corpus size.
+        """Persisted embedding for a chunk; computed once and stored when missing.
+
+        New chunks get their vector at ingest (see RAGIngestService). Chunks that
+        predate that (or whose embedding call failed at ingest) are backfilled
+        lazily here, then never embedded again.
         """
-        cache_key = f"rag:chunk_embedding:{chunk.id}"
-        cached = get_cached(cache_key)
-        if isinstance(cached, list) and cached:
-            return cached
         try:
-            vector = self.ai_client.embeddings(chunk.content[:1000])
+            row = chunk.embedding_row
+        except Exception:
+            row = None
+        if row is not None and row.vector:
+            return list(row.vector)
+        try:
+            vector = self.ai_client.embeddings((chunk.content or "")[:EMBED_MAX_CHARS])
         except Exception:
             return None
         if vector:
-            set_cached(cache_key, vector, EMBEDDING_CACHE_TTL)
+            try:
+                self.db.add(DocumentChunkEmbedding(
+                    chunk_id=chunk.id,
+                    model=getattr(self.ai_client, "deployment", None),
+                    dimensions=len(vector),
+                    vector=list(vector),
+                ))
+                self.db.commit()
+            except Exception:
+                logger.warning("Could not persist chunk embedding", exc_info=True)
+                self.db.rollback()
         return vector
-    
+
     def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
         if not vec1 or not vec2:
             return 0.0

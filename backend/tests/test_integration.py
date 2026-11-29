@@ -4,6 +4,15 @@ from unittest.mock import patch, MagicMock
 import time
 
 
+import pytest as _pytest_sr
+
+
+@_pytest_sr.fixture(autouse=True)
+def _self_registration_on(monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "ALLOW_SELF_REGISTRATION", True)
+
+
 class TestAuthFlow:
     """Integration tests for full authentication flow."""
 
@@ -12,7 +21,7 @@ class TestAuthFlow:
         # Register a new user
         register_resp = client.post("/api/v1/auth/register", json={
             "email": "newuser@example.com",
-            "password": "pass123",
+            "password": "pass1234567",
             "name": "New User",
             "employee_id": "EMP001",
             "designation": "Software Engineer"
@@ -26,7 +35,7 @@ class TestAuthFlow:
         # Login with the registered user
         login_resp = client.post("/api/v1/auth/login", json={
             "email": "newuser@example.com",
-            "password": "pass123"
+            "password": "pass1234567"
         })
         assert login_resp.status_code == status.HTTP_200_OK
         token_data = login_resp.json()
@@ -53,7 +62,7 @@ class TestAuthFlow:
         """Test registering with existing email returns 400."""
         register_resp = client.post("/api/v1/auth/register", json={
             "email": "test@example.com",
-            "password": "pass123",
+            "password": "pass1234567",
             "name": "Duplicate User"
         })
         assert register_resp.status_code == status.HTTP_400_BAD_REQUEST
@@ -122,7 +131,7 @@ class TestChatFlow:
 class TestTicketFlow:
     """Integration tests for ticket management flows."""
 
-    def test_create_and_update_ticket(self, client, test_user, auth_headers):
+    def test_create_and_update_ticket(self, client, test_user, auth_headers, hr_auth_headers):
         """Test creating a ticket and updating its status."""
         # Create a new ticket
         ticket_resp = client.post("/api/v1/tickets", headers=auth_headers, json={
@@ -140,7 +149,7 @@ class TestTicketFlow:
         # Update ticket status
         update_resp = client.patch(
             f"/api/v1/tickets/{ticket_id}",
-            headers=auth_headers,
+            headers=hr_auth_headers,
             json={"status": "in_progress"}
         )
         assert update_resp.status_code == status.HTTP_200_OK

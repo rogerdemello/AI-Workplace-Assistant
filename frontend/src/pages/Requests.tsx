@@ -19,6 +19,7 @@ import {
   type RequestSummary,
   type RequestType,
 } from "@/lib/api/requests";
+import { parseServerDate } from "@/lib/utils";
 
 const TYPE_META: Record<RequestType, { label: string; icon: typeof FileText }> = {
   appointment: { label: "Appointment", icon: CalendarClock },
@@ -396,7 +397,7 @@ function describeDetails(row: EmployeeRequestRow): string {
 
 function formatDate(value: string | null): string {
   if (!value) return "—";
-  const parsed = new Date(value);
+  const parsed = parseServerDate(value);
   if (Number.isNaN(parsed.getTime())) return value;
   return parsed.toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }

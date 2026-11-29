@@ -1,12 +1,12 @@
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import List, Optional
 from uuid import UUID, uuid4
 import hashlib
 from sqlalchemy.orm import Session
 
-from ...auth import get_current_user
+from ...auth import get_current_user, require_roles
 from ...database import get_db
 from ...models.anonymous_feedback import AnonymousFeedback
 from ...models.chat_feedback import ChatFeedback
@@ -154,4 +154,57 @@ def submit_chat_csat(
         rating=row.rating,
         created_at=row.created_at,
         status="submitted",
+    )
+
+
+
+class AnonymousFeedbackItem(BaseModel):
+    id: UUID
+    category: str
+    message: str
+    status: str
+    created_at: datetime
+
+
+class AnonymousFeedbackStatusUpdate(BaseModel):
+    status: str = Field(pattern="^(submitted|reviewing|resolved|dismissed)$")
+
+
+@router.get("/anonymous", response_model=List[AnonymousFeedbackItem])
+def list_anonymous_feedback(
+    status_filter: Optional[str] = Query(None, alias="status", max_length=24),
+    category: Optional[str] = Query(None, max_length=32),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    _hr: User = Depends(require_roles(["hr", "admin"])),
+):
+    """HR/admin: read and triage anonymous submissions (no identity is stored)."""
+    q = db.query(AnonymousFeedback)
+    if status_filter:
+        q = q.filter(AnonymousFeedback.status == status_filter)
+    if category:
+        q = q.filter(AnonymousFeedback.category == category)
+    rows = q.order_by(AnonymousFeedback.created_at.desc()).offset(offset).limit(limit).all()
+    return [
+        AnonymousFeedbackItem(id=r.id, category=r.category, message=r.message, status=r.status, created_at=r.created_at)
+        for r in rows
+    ]
+
+
+@router.patch("/anonymous/{feedback_id}", response_model=AnonymousFeedbackItem)
+def update_anonymous_feedback_status(
+    feedback_id: UUID,
+    payload: AnonymousFeedbackStatusUpdate,
+    db: Session = Depends(get_db),
+    _hr: User = Depends(require_roles(["hr", "admin"])),
+):
+    row = db.query(AnonymousFeedback).filter(AnonymousFeedback.id == feedback_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Feedback not found")
+    row.status = payload.status
+    db.commit()
+    db.refresh(row)
+    return AnonymousFeedbackItem(
+        id=row.id, category=row.category, message=row.message, status=row.status, created_at=row.created_at
     )

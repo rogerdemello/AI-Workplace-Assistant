@@ -16,6 +16,7 @@ specifically requires it.
 """
 from __future__ import annotations
 
+from ...config import live_setting, settings
 import logging
 import os
 import secrets
@@ -41,22 +42,22 @@ _DOC_HINT = "SSO is not configured on this deployment. See docs/SSO.md."
 
 
 def _secret() -> str:
-    return os.getenv("SECRET_KEY", "your-secret-key-here")
+    return settings.SECRET_KEY
 
 
 def _oidc_config() -> dict | None:
-    client_id = os.getenv("OIDC_CLIENT_ID", "").strip()
-    client_secret = os.getenv("OIDC_CLIENT_SECRET", "").strip()
-    issuer = os.getenv("OIDC_ISSUER", "").strip().rstrip("/")
+    client_id = live_setting("OIDC_CLIENT_ID").strip()
+    client_secret = live_setting("OIDC_CLIENT_SECRET").strip()
+    issuer = live_setting("OIDC_ISSUER").strip().rstrip("/")
     if not (client_id and client_secret and issuer):
         return None
     return {
         "client_id": client_id,
         "client_secret": client_secret,
         "issuer": issuer,
-        "name": os.getenv("OIDC_PROVIDER_NAME", "SSO"),
-        "scopes": os.getenv("OIDC_SCOPES", "openid email profile"),
-        "provider_key": os.getenv("OIDC_PROVIDER_KEY", "oidc"),
+        "name": live_setting("OIDC_PROVIDER_NAME"),
+        "scopes": live_setting("OIDC_SCOPES"),
+        "provider_key": live_setting("OIDC_PROVIDER_KEY"),
     }
 
 
@@ -68,7 +69,7 @@ def _discover(issuer: str) -> dict:
 
 
 def _redirect_uri(request: Request, provider: str) -> str:
-    override = os.getenv("OIDC_REDIRECT_URI", "").strip()
+    override = live_setting("OIDC_REDIRECT_URI").strip()
     if override:
         return override
     base = str(request.base_url).rstrip("/")
@@ -76,7 +77,7 @@ def _redirect_uri(request: Request, provider: str) -> str:
 
 
 def _frontend_login_url() -> str:
-    base = os.getenv("FRONTEND_BASE_URL", "").rstrip("/")
+    base = live_setting("FRONTEND_BASE_URL").rstrip("/")
     return f"{base}/login" if base else "/login"
 
 
@@ -198,7 +199,7 @@ def handle_callback(
 
     user = db.query(User).filter(User.email == email).first()
     if not user:
-        if os.getenv("OIDC_AUTO_PROVISION", "true").lower() not in ("1", "true", "yes"):
+        if not live_setting("OIDC_AUTO_PROVISION"):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No MARK account exists for this email")
         user = User(
             name=name,

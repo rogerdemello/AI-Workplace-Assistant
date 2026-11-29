@@ -69,7 +69,7 @@ def get_overview(
 
 @router.get("/sentiment", response_model=List[SentimentTrendResponse])
 def get_sentiment_trend(
-    days: int = Query(default=14, le=90),
+    days: int = Query(default=14, ge=1, le=90),
     db: Session = Depends(get_db),
     _hr=Depends(require_roles(["hr", "admin"])),
 ):
@@ -79,7 +79,7 @@ def get_sentiment_trend(
 
 @router.get("/emotions", response_model=List[EmotionTrendResponse])
 def get_emotion_trend(
-    days: int = Query(default=14, le=90),
+    days: int = Query(default=14, ge=1, le=90),
     db: Session = Depends(get_db),
     _hr=Depends(require_roles(["hr", "admin"])),
 ):
@@ -110,7 +110,7 @@ def get_sentiment_source_drift_timeseries(
 
 @router.get("/manager/emotions", response_model=List[EmotionTrendResponse])
 def get_manager_emotion_trend(
-    days: int = Query(default=14, le=90),
+    days: int = Query(default=14, ge=1, le=90),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(["manager"])),
 ):
@@ -133,7 +133,7 @@ def get_manager_sentiment_source_drift_timeseries(
 
 @router.get("/employees", response_model=List[EmployeeInsightResponse])
 def get_employee_insights(
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     _hr=Depends(require_roles(["hr", "admin"])),
 ):
@@ -143,7 +143,7 @@ def get_employee_insights(
 
 @router.get("/dashboard", response_model=DashboardBundleResponse)
 def get_hr_dashboard_bundle(
-    days: int = Query(default=14, le=90),
+    days: int = Query(default=14, ge=1, le=90),
     drift_days: int = Query(default=7, ge=1, le=90),
     db: Session = Depends(get_db),
     _hr=Depends(require_roles(["hr", "admin"])),
@@ -329,7 +329,7 @@ def get_executive_dashboard(
 
 @router.get("/insights", response_model=List[InsightResponse])
 def get_insights(
-    limit: int = Query(default=20, le=100),
+    limit: int = Query(default=20, ge=1, le=100),
     include_resolved: bool = Query(default=False),
     db: Session = Depends(get_db),
     _hr=Depends(require_roles(["hr", "admin"])),
@@ -364,7 +364,7 @@ def get_insights(
 
 @router.get("/manager-effectiveness", response_model=List[ManagerEffectivenessResponse])
 def get_manager_effectiveness(
-    limit: int = Query(default=25, le=200),
+    limit: int = Query(default=25, ge=1, le=200),
     db: Session = Depends(get_db),
     _hr=Depends(require_roles(["hr", "admin"])),
 ):
@@ -374,7 +374,7 @@ def get_manager_effectiveness(
 
 @router.get("/manager/team", response_model=List[EmployeeInsightResponse])
 def get_manager_team_insights(
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(["manager"])),
 ):
@@ -384,7 +384,7 @@ def get_manager_team_insights(
 
 @router.get("/manager/dashboard", response_model=ManagerDashboardBundleResponse)
 def get_manager_dashboard_bundle(
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(["manager"])),
 ):

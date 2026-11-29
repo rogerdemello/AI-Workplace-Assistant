@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, UploadFile
 from sqlalchemy.orm import Session
 from typing import Optional
 
+from ...config import live_setting
 from ...database import get_db
 from ...schemas.attachment import AttachmentResponse, AttachmentEntityType
 from ...auth import get_current_user
@@ -14,8 +15,18 @@ from ...models.attachment import Attachment
 
 router = APIRouter(prefix="/attachments", tags=["attachments"])
 
-# Upload directory - relative to backend root
-UPLOAD_DIR = Path(__file__).parent.parent.parent / "uploads"
+ALLOWED_EXTENSIONS = {
+    ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".txt", ".csv",
+    ".doc", ".docx", ".xls", ".xlsx",
+}
+
+# Upload directory: UPLOAD_DIR setting, else backend/uploads (outside app/, so it is
+# not baked into images or watched by --reload).
+UPLOAD_DIR = (
+    Path(str(live_setting("UPLOAD_DIR")))
+    if str(live_setting("UPLOAD_DIR") or "").strip()
+    else Path(__file__).resolve().parent.parent.parent.parent / "uploads"
+)
 
 
 def get_upload_dir() -> Path:
@@ -37,9 +48,12 @@ def save_file(file: UploadFile, dest_dir: Path) -> tuple[str, str, int]:
     unique_filename = f"{uuid.uuid4()}{file_ext}"
     file_path = dest_dir / unique_filename
     
-    # Read file content
-    content = file.file.read()
+    # Read file content, refusing anything over the configured cap.
+    max_bytes = int(live_setting("MAX_UPLOAD_BYTES"))
+    content = file.file.read(max_bytes + 1)
     file_size = len(content)
+    if file_size > max_bytes:
+        raise HTTPException(status_code=413, detail=f"File is larger than {max_bytes // (1024 * 1024)} MB")
     
     # Write to disk
     with open(file_path, "wb") as f:
@@ -66,16 +80,22 @@ async def upload_attachment(
     - **entity_type**: Type of entity (ticket or leave_request)
     - **entity_id**: ID of the associated entity
     """
-    # Validate entity exists based on entity_type
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=415, detail="This file type is not allowed")
+    is_hr = str(getattr(current_user.role, "value", current_user.role)) in ("hr", "admin")
+
+    # Validate entity exists AND belongs to the caller (HR/admin may attach to any).
+    # A foreign entity reports 404 so ids cannot be probed.
     if entity_type == AttachmentEntityType.ticket:
         from ...models.ticket import Ticket
         entity = db.query(Ticket).filter(Ticket.id == entity_id).first()
-        if not entity:
+        if not entity or (not is_hr and entity.user_id != current_user.id):
             raise HTTPException(status_code=404, detail="Ticket not found")
     elif entity_type == AttachmentEntityType.leave_request:
         from ...models.leave_request import LeaveRequest
         entity = db.query(LeaveRequest).filter(LeaveRequest.id == entity_id).first()
-        if not entity:
+        if not entity or (not is_hr and entity.user_id != current_user.id):
             raise HTTPException(status_code=404, detail="Leave request not found")
     
     # Save file to disk

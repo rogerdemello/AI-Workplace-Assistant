@@ -8,6 +8,7 @@ Seat *usage* is always the live count of active users from our own DB.
 """
 from __future__ import annotations
 
+from ...config import live_setting
 import logging
 import os
 from datetime import date, datetime, timedelta, timezone
@@ -50,17 +51,32 @@ class SubscriptionResponse(BaseModel):
 
 
 def _env_subscription(seats_used: int) -> SubscriptionResponse:
-    seat_limit = int(os.getenv("BILLING_SEAT_LIMIT", "250"))
-    renews = date.today() + timedelta(days=int(os.getenv("BILLING_RENEWAL_DAYS", "30")))
+    if not str(live_setting("BILLING_PLAN_NAME") or "").strip():
+        # Nothing configured and no Stripe: say so instead of inventing a plan,
+        # a price and a rolling renewal date.
+        return SubscriptionResponse(
+            plan_name="Not configured",
+            plan_tier="",
+            billing_cycle="",
+            seat_limit=0,
+            seats_used=seats_used,
+            renews_on="",
+            currency=str(live_setting("BILLING_CURRENCY") or "USD"),
+            monthly_estimate=0.0,
+            features=[],
+            source="not_configured",
+        )
+    seat_limit = int(live_setting("BILLING_SEAT_LIMIT"))
+    renews = date.today() + timedelta(days=int(live_setting("BILLING_RENEWAL_DAYS")))
     return SubscriptionResponse(
-        plan_name=os.getenv("BILLING_PLAN_NAME", "MARK Business"),
-        plan_tier=os.getenv("BILLING_PLAN_TIER", "business"),
-        billing_cycle=os.getenv("BILLING_CYCLE", "annual"),
+        plan_name=live_setting("BILLING_PLAN_NAME"),
+        plan_tier=live_setting("BILLING_PLAN_TIER"),
+        billing_cycle=live_setting("BILLING_CYCLE"),
         seat_limit=seat_limit,
         seats_used=seats_used,
         renews_on=renews.isoformat(),
-        currency=os.getenv("BILLING_CURRENCY", "USD"),
-        monthly_estimate=float(os.getenv("BILLING_MONTHLY_ESTIMATE", "499.0")),
+        currency=live_setting("BILLING_CURRENCY"),
+        monthly_estimate=float(live_setting("BILLING_MONTHLY_ESTIMATE")),
         features=_DEFAULT_FEATURES,
         source="config",
     )
@@ -70,10 +86,10 @@ def _fetch_stripe_subscription(api_key: str, seats_used: int) -> SubscriptionRes
     """Best-effort Stripe lookup. Returns None on any failure (caller falls back)."""
     headers = {"Authorization": f"Bearer {api_key}"}
     params = [("expand[]", "items.data.price.product")]
-    sub_id = os.getenv("STRIPE_SUBSCRIPTION_ID", "").strip()
-    customer_id = os.getenv("STRIPE_CUSTOMER_ID", "").strip()
+    sub_id = live_setting("STRIPE_SUBSCRIPTION_ID").strip()
+    customer_id = live_setting("STRIPE_CUSTOMER_ID").strip()
     try:
-        with httpx.Client(timeout=12.0) as client:
+        with httpx.Client(timeout=5.0) as client:
             if sub_id:
                 resp = client.get(f"{_STRIPE_API}/subscriptions/{sub_id}", headers=headers, params=params)
                 resp.raise_for_status()
@@ -109,7 +125,7 @@ def _fetch_stripe_subscription(api_key: str, seats_used: int) -> SubscriptionRes
     plan_name = (
         product.get("name")
         or price.get("nickname")
-        or os.getenv("BILLING_PLAN_NAME", "MARK Business")
+        or live_setting("BILLING_PLAN_NAME")
     )
     period_end = sub.get("current_period_end")
     if period_end:
@@ -126,7 +142,7 @@ def _fetch_stripe_subscription(api_key: str, seats_used: int) -> SubscriptionRes
 
     return SubscriptionResponse(
         plan_name=plan_name,
-        plan_tier=str((product.get("metadata") or {}).get("tier", os.getenv("BILLING_PLAN_TIER", "business"))),
+        plan_tier=str((product.get("metadata") or {}).get("tier", live_setting("BILLING_PLAN_TIER"))),
         billing_cycle=billing_cycle,
         seat_limit=quantity,
         seats_used=seats_used,
@@ -145,7 +161,7 @@ def get_subscription(
 ):
     seats_used = int(db.query(func.count(User.id)).filter(User.status == UserStatus.active).scalar() or 0)
 
-    api_key = os.getenv("STRIPE_API_KEY", "").strip()
+    api_key = live_setting("STRIPE_API_KEY").strip()
     if api_key:
         live = _fetch_stripe_subscription(api_key, seats_used)
         if live is not None:

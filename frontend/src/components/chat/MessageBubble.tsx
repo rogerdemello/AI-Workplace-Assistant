@@ -4,6 +4,8 @@ import { Link } from "react-router-dom";
 import { Sparkles } from "lucide-react";
 import type { ChatRecord } from "@/types/chat";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/contexts/AuthContext";
+import { languageLabel } from "@/lib/chat-language";
 
 interface Props {
   message: ChatRecord;
@@ -11,7 +13,8 @@ interface Props {
 
 // Matches in-app paths (/surveys?survey=…) and absolute http(s) URLs. React
 // escapes the non-matched text, so this is safe against injection.
-const LINK_RE = /(https?:\/\/[^\s]+|\/[A-Za-z0-9/_\-?=&%.]+)/g;
+// In-app paths are limited to real routes so prose like "and/or" or "24/7" is never linked.
+const LINK_RE = /(https?:\/\/[^\s]+|(?<![\w/])\/(?:surveys|requests|rooms|employee|chat|tickets|knowledge-base)(?:[A-Za-z0-9/_\-?=&%.]*[A-Za-z0-9/_\-=&%])?)/g;
 
 function renderWithLinks(text: string) {
   const parts = text.split(LINK_RE);
@@ -35,6 +38,7 @@ function renderWithLinks(text: string) {
 }
 
 export function MessageBubble({ message }: Props) {
+  const { session } = useAuth();
   const isUser = message.role === "user";
 
   return (
@@ -71,10 +75,26 @@ export function MessageBubble({ message }: Props) {
           )}
         </div>
 
-        {/* Keep message bubble minimal; structured controls render in ChatPanel. */}
+        {!isUser && message.language && message.text.length > 0 ? (
+          <span className="block text-[10px] uppercase tracking-wider text-muted-foreground px-1" data-testid="reply-language">
+            Replied in {languageLabel(message.language)}
+          </span>
+        ) : null}
+
+        {!isUser && message.advisor?.label && message.text.length > 0 ? (
+          <span
+            className="inline-flex items-center gap-1 text-[10px] uppercase tracking-wider text-muted-foreground px-1"
+            title={message.advisor.persona ? `${message.advisor.label} · ${message.advisor.persona}` : message.advisor.label}
+          >
+            <span className="size-1 rounded-full bg-accent" aria-hidden />
+            {message.advisor.label}
+          </span>
+        ) : null}
       </div>
       {isUser && (
-        <div className="size-8 shrink-0 rounded-full bg-teal-grad grid place-items-center text-primary-foreground text-[11px] font-medium">AM</div>
+        <div className="size-8 shrink-0 rounded-full bg-teal-grad grid place-items-center text-primary-foreground text-[11px] font-medium" aria-hidden>
+          {(session?.name || "You").split(" ").map((p) => p[0]).join("").slice(0, 2).toUpperCase()}
+        </div>
       )}
     </motion.div>
   );

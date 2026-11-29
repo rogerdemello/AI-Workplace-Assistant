@@ -86,12 +86,8 @@ class LifeDataService:
                     ]
             except Exception:
                 pass
-        pref = (preference or "mixed").lower()
-        return [
-            PlaceSuggestion(name="Green Bowl Cafe", distance_km=0.6, rating=4.5, cuisine="veg" if "veg" in pref else "healthy"),
-            PlaceSuggestion(name="Spice Route Kitchen", distance_km=1.2, rating=4.3, cuisine="indian"),
-            PlaceSuggestion(name="Quick Bite Hub", distance_km=0.9, rating=4.1, cuisine="multi"),
-        ]
+        # No configured places provider: say so rather than inventing restaurants.
+        return []
 
     def lunch_menu(self) -> List[str]:
         raw = (settings.LIFE_CAFETERIA_MENU_JSON or "").strip()
@@ -102,7 +98,7 @@ class LifeDataService:
                     return [str(item) for item in payload if str(item).strip()][:10]
             except Exception:
                 pass
-        return ["Dal tadka", "Jeera rice", "Grilled veggies", "Curd", "Fruit bowl"]
+        return []
 
     def _weather_label(self, weather_code: int) -> str:
         mapping = {

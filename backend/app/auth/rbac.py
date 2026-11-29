@@ -1,13 +1,15 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 from uuid import UUID
 
 from ..database import get_db
 from ..models.user import User, UserRole, UserStatus
 
-security = HTTPBearer()
+# auto_error=False so a missing/garbled Authorization header yields a proper 401
+# (+ WWW-Authenticate) instead of FastAPI's default 403.
+security = HTTPBearer(auto_error=False)
 
 
 def _normalize_role_value(role: str | UserRole | None) -> str:
@@ -21,16 +23,23 @@ def _normalize_allowed_roles(allowed_roles: Iterable[str | UserRole]) -> set[str
 
 
 def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: Session = Depends(get_db)
 ) -> User:
     from .jwt import verify_token
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     token = credentials.credentials
     payload = verify_token(token)
     if payload is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials"
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     user_id = payload.get("sub")
     email = payload.get("email", "demo@example.com")

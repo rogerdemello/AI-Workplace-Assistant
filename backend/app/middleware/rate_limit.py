@@ -3,8 +3,10 @@ from fastapi.responses import JSONResponse
 from typing import Dict, Optional, Union, Any
 import time
 import redis
-import os
 import logging
+
+from ..config import live_setting
+from ..core.client_identity import request_identity
 
 logger = logging.getLogger(__name__)
 
@@ -16,8 +18,8 @@ class RateLimiter:
     """Per-user rate limiter using Redis as the backend store."""
     
     def __init__(self):
-        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
-        self._is_testing = os.getenv("TESTING", "0").lower() in ("1", "true", "yes")
+        redis_url = str(live_setting("REDIS_URL"))
+        self._is_testing = bool(live_setting("TESTING"))
         self.redis_client: RedisClient = None
         try:
             client: Any = redis.from_url(
@@ -49,9 +51,12 @@ class RateLimiter:
         deterministically within a short request burst.
         """
         return {
-            "chat": 200,       # 200 chat messages per hour
-            "ai": 100,         # 100 AI calls per hour
-            "api": 49 if self._is_testing else 2000  # 2000 general API calls per hour
+            "chat": int(live_setting("RATE_LIMIT_CHAT_PER_HOUR")),
+            "ai": int(live_setting("RATE_LIMIT_AI_PER_HOUR")),
+            # login / register / inbound mail / anonymous feedback (keyed by IP)
+            "auth": int(live_setting("RATE_LIMIT_AUTH_PER_HOUR")),
+            "email": 20,       # outbound mails per user per hour
+            "api": 49 if self._is_testing else int(live_setting("RATE_LIMIT_API_PER_HOUR")),
         }
     
     def _get_memory_count(self, key: str) -> int:
@@ -90,18 +95,14 @@ class RateLimiter:
         
         if self.use_redis and self.redis_client:
             try:
-                current: Any = self.redis_client.get(key)
-                
-                if current is None:
-                    self.redis_client.setex(key, self.window_size, 1)
-                    return True, 1
-                
-                current_count = int(current)  # type: ignore[arg-type]
-                if current_count >= limit:
-                    return False, current_count
-                
-                self.redis_client.incr(key)
-                return True, current_count + 1
+                # Atomic: INCR first, set the window on the first hit. A
+                # get-then-incr let concurrent requests all slip under the limit.
+                new_count = int(self.redis_client.incr(key))  # type: ignore[arg-type]
+                if new_count == 1:
+                    self.redis_client.expire(key, self.window_size)
+                if new_count > limit:
+                    return False, limit
+                return True, new_count
             except Exception as e:
                 logger.error(f"Redis error in rate limit check: {e}")
         
@@ -113,6 +114,43 @@ class RateLimiter:
         new_count = self._increment_memory(key)
         return True, new_count
     
+    # ---- generic windowed counters (used by login throttling) -------------
+    def incr_window(self, key: str, window_seconds: int) -> int:
+        key = f"rate_limit:{key}"
+        if self.use_redis and self.redis_client:
+            try:
+                n = int(self.redis_client.incr(key))  # type: ignore[arg-type]
+                if n == 1:
+                    self.redis_client.expire(key, window_seconds)
+                return n
+            except Exception as e:
+                logger.error(f"Redis error in incr_window: {e}")
+        now = time.time()
+        count, reset_time = self._memory_store.get(key, (0, now + window_seconds))
+        if now > reset_time:
+            count, reset_time = 0, now + window_seconds
+        self._memory_store[key] = (count + 1, reset_time)
+        return count + 1
+
+    def get_window_count(self, key: str) -> int:
+        key = f"rate_limit:{key}"
+        if self.use_redis and self.redis_client:
+            try:
+                v = self.redis_client.get(key)
+                return int(v) if v is not None else 0  # type: ignore[arg-type]
+            except Exception:
+                pass
+        return self._get_memory_count(key)
+
+    def clear_key(self, key: str) -> None:
+        key = f"rate_limit:{key}"
+        self._memory_store.pop(key, None)
+        if self.use_redis and self.redis_client:
+            try:
+                self.redis_client.delete(key)
+            except Exception:
+                pass
+
     def get_remaining(self, user_id: str, endpoint_type: str) -> int:
         """Get remaining requests for user and endpoint."""
         limit = self.limits.get(endpoint_type, 100)
@@ -149,40 +187,47 @@ class RateLimiter:
 rate_limiter = RateLimiter()
 
 
+_AUTH_PATH_SUFFIXES = (
+    "/auth/login",
+    "/auth/register",
+    "/auth/change-password",
+    "/email/inbound",
+    "/feedback/anonymous",
+    "/demo/login",
+)
+
+
+def _is_auth_path(path: str) -> bool:
+    return any(path.endswith(sfx) for sfx in _AUTH_PATH_SUFFIXES)
+
+
 async def rate_limit_middleware(request: Request, call_next):
     """
     Middleware to enforce rate limiting on API endpoints.
     
     Returns 429 if rate limit is exceeded.
     """
-    # Skip rate limiting for health checks and root
-    if request.url.path in ["/health", "/"]:
-        return await call_next(request)
-
-    # Skip rate limiting for docs and openapi
-    if request.url.path.startswith("/docs") or request.url.path.startswith("/openapi"):
+    path = request.url.path
+    # Probes, root and docs never count (a flooded bucket must not fail health checks).
+    if path in ("/health", "/healthz", "/readyz", "/") or path.startswith("/docs") or path.startswith("/openapi"):
         return await call_next(request)
 
     # Skip OPTIONS preflight requests (CORS) — don't count against limit
     if request.method == "OPTIONS":
         return await call_next(request)
-    
-    # Extract user_id from request state or use IP
-    user_id = getattr(request.state, "user_id", None)
-    if not user_id:
-        # Fall back to IP address
-        client_host = request.client.host if request.client else "anonymous"
-        user_id = getattr(request.state, "device_id", client_host)
-    
-    # Determine endpoint type
+
+    user_id = request_identity(request)
+
+    # Segment-based classification (substring matching misfiled e.g. "/aibo").
+    segments = [seg for seg in path.split("/") if seg]
     endpoint_type = "api"
-    path = request.url.path
-    
-    if "/chat" in path:
+    if _is_auth_path(path):
+        endpoint_type = "auth"
+    elif "chat" in segments:
         endpoint_type = "chat"
-    elif "/ai" in path:
+    elif "ai" in segments:
         endpoint_type = "ai"
-    
+
     # Check rate limit
     is_allowed, current_count = await rate_limiter.check_rate_limit(user_id, endpoint_type)
     

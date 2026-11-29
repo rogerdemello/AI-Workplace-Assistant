@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useEffect, useState } from "react";
 import { CalendarConnectCard } from "@/components/employee/CalendarConnectCard";
 import { WhatsappLinkCard } from "@/components/employee/WhatsappLinkCard";
+import { DataAssistCards } from "@/components/employee/DataAssistCards";
 import { MedicationReminderCard } from "@/components/employee/MedicationReminderCard";
 import {
   cancelReminder,
@@ -26,11 +27,12 @@ import {
 import { LeaveRequestDialog } from "@/components/employee/LeaveRequestDialog";
 import { MyLeaveRequests } from "@/components/employee/MyLeaveRequests";
 import { toast } from "sonner";
+import { parseServerDate } from "@/lib/utils";
 
 function formatLastChat(iso: string | null | undefined): { value: string; hint: string } {
   if (!iso) return { value: "—", hint: "No chats yet" };
   try {
-    const d = new Date(iso);
+    const d = parseServerDate(iso);
     const diff = Date.now() - d.getTime();
     const mins = Math.floor(diff / 60000);
     if (mins < 2) return { value: "Just now", hint: "Last message" };
@@ -353,6 +355,7 @@ export default function Employee() {
           )}
         </div>
 
+        <DataAssistCards />
         <MedicationReminderCard />
 
         <WhatsappLinkCard />
@@ -405,7 +408,7 @@ function Stat({ label, value, unit, hint }: { label: string; value: string; unit
 
 function formatReminderDate(value: string | null): string {
   if (!value) return "Not scheduled";
-  const parsed = new Date(value);
+  const parsed = parseServerDate(value);
   if (Number.isNaN(parsed.getTime())) return "Not scheduled";
   return parsed.toLocaleString(undefined, {
     month: "short",

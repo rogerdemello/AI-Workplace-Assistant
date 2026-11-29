@@ -29,9 +29,9 @@ class User(Base):
     email = Column(String, unique=True, nullable=False, index=True)
     hashed_password = Column(String, nullable=False)
     role = Column(SQLEnum(UserRole), default=UserRole.employee)
-    department_id = Column(UUID, ForeignKey("departments.id"), nullable=True)
+    department_id = Column(UUID, ForeignKey("departments.id"), nullable=True, index=True)
     designation = Column(String(100))
-    manager_id = Column(UUID, ForeignKey("users.id"), nullable=True)
+    manager_id = Column(UUID, ForeignKey("users.id"), nullable=True, index=True)
     status = Column(SQLEnum(UserStatus), default=UserStatus.active, index=True)
     # Set when an employee's departure is known, so MARK can trigger an exit
     # survey/check-in around that date. Nullable — most active users have none.

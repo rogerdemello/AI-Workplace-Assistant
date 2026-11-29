@@ -23,6 +23,7 @@ Migration playbook (when you do migrate a column):
 
 from __future__ import annotations
 
+from ..config import live_setting
 import logging
 import os
 from functools import lru_cache
@@ -43,7 +44,7 @@ def _get_fernet():
     while the API is running; a rotation requires a deploy and a re-encrypt
     pass anyway.
     """
-    key = (os.getenv("MARK_ENCRYPTION_KEY") or "").strip()
+    key = (live_setting("MARK_ENCRYPTION_KEY") or "").strip()
     if not key:
         return None
     try:

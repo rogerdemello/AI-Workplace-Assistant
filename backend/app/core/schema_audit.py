@@ -119,3 +119,21 @@ def audit_schema(engine: Engine, logger: logging.Logger) -> None:
             logger.info("schema_audit: schema in sync with alembic head %s", latest)
     except Exception:
         logger.exception("schema_audit: unexpected error during audit (non-fatal)")
+
+
+def schema_status(engine: Engine) -> dict:
+    """Machine-readable result for the readiness probe (never raises)."""
+    try:
+        if engine.dialect.name == "sqlite":
+            return {"status": "ok", "detail": "sqlite"}
+        latest = _latest_revision_on_disk()
+        stamped = _stamped_revision(engine)
+        if not _db_has_tables(engine):
+            return {"status": "error", "detail": "empty database; run alembic upgrade head"}
+        if latest is None:
+            return {"status": "unknown", "detail": "alembic head undetermined"}
+        if stamped != latest:
+            return {"status": "drift", "detail": "pending migrations; run alembic upgrade head"}
+        return {"status": "ok"}
+    except Exception:
+        return {"status": "unknown"}

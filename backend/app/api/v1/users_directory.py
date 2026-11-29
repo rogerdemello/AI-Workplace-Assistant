@@ -1,13 +1,16 @@
 """Directory: users for HR and profile lookup by id."""
 from __future__ import annotations
 
+from ...config import live_setting
 import os
 from datetime import date
 from typing import List, Optional, Tuple
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import func as sa_func, or_ as sa_or
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ...auth import get_current_user, require_roles
@@ -16,7 +19,7 @@ from ...models.department import Department
 from ...models.survey import Survey, SurveyResponse
 from ...models.ticket import Ticket
 from ...models.user import User, UserRole, UserStatus
-from ...models.leave_request import LeaveRequest, LeaveStatus as LeaveRowStatus
+from ...models.leave_request import LeaveRequest, LeaveStatus as LeaveRowStatus, LeaveType
 from ...models.sentiment_log import SentimentLog
 from ...models.mood_entry import MoodEntry
 from ...models.conversation import Message, MessageSender, Conversation
@@ -86,7 +89,7 @@ def _can_view(target: User, viewer: User) -> bool:
 
 
 def _leave_balance_for_user(db: Session, user_id) -> Tuple[int, int, int]:
-    annual = int(os.getenv("ANNUAL_LEAVE_DAYS", "25"))
+    annual = int(live_setting("ANNUAL_LEAVE_DAYS"))
     year_start = date(date.today().year, 1, 1)
     year_end = date(date.today().year, 12, 31)
     rows = (
@@ -94,6 +97,9 @@ def _leave_balance_for_user(db: Session, user_id) -> Tuple[int, int, int]:
         .filter(
             LeaveRequest.user_id == user_id,
             LeaveRequest.status == LeaveRowStatus.approved,
+            # Only annual (paid) leave draws down the allowance; sick, WFH and
+            # unpaid days do not.
+            LeaveRequest.leave_type == LeaveType.paid,
             LeaveRequest.start_date <= year_end,
             LeaveRequest.end_date >= year_start,
         )
@@ -107,6 +113,53 @@ def _leave_balance_for_user(db: Session, user_id) -> Tuple[int, int, int]:
             used += (e - s).days + 1
     remaining = max(0, annual - used)
     return annual, used, remaining
+
+
+def _role_value(user) -> str:
+    return user.role.value if hasattr(user.role, "value") else str(user.role)
+
+
+def _parse_optional_uuid(raw, field: str) -> Optional[UUID]:
+    """'' / None -> None; anything else must be a UUID (422 otherwise, never a 500)."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        return UUID(str(raw).strip())
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{field} must be a UUID")
+
+
+def _validate_manager(db: Session, manager_id: Optional[UUID], subject_id: Optional[UUID]) -> None:
+    if manager_id is None:
+        return
+    if subject_id is not None and manager_id == subject_id:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A user cannot manage themselves")
+    mgr = db.query(User).filter(User.id == manager_id).first()
+    if mgr is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="manager_id does not match a user")
+    if subject_id is not None:
+        # Reject reporting cycles: walk up from the proposed manager.
+        seen = set()
+        cur = mgr
+        while cur is not None and cur.manager_id is not None and len(seen) < 100:
+            if cur.manager_id == subject_id:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="That assignment would create a reporting cycle")
+            if cur.manager_id in seen:
+                break
+            seen.add(cur.manager_id)
+            cur = db.query(User).filter(User.id == cur.manager_id).first()
+
+
+def _validate_department(db: Session, department_id: Optional[UUID]) -> None:
+    if department_id is not None and db.query(Department).filter(Department.id == department_id).first() is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="department_id does not match a department")
+
+
+def _email_taken(db: Session, email: str, exclude_id: Optional[UUID] = None) -> bool:
+    q = db.query(User).filter(sa_func.lower(User.email) == email.lower())
+    if exclude_id is not None:
+        q = q.filter(User.id != exclude_id)
+    return q.first() is not None
 
 
 class UserSelfUpdate(BaseModel):
@@ -187,6 +240,26 @@ def admin_update_user(
     if not u:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
+    if payload.role == "admin" and _role_value(_hr) != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an admin can grant the admin role")
+    if u.id == _hr.id and (
+        (payload.role is not None and payload.role != _role_value(u))
+        or (payload.status is not None and payload.status != "active")
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot change your own role or deactivate yourself")
+    new_manager_id = _parse_optional_uuid(payload.manager_id, "manager_id")
+    new_department_id = _parse_optional_uuid(payload.department_id, "department_id")
+    if payload.manager_id is not None:
+        _validate_manager(db, new_manager_id, u.id)
+    if payload.department_id is not None:
+        _validate_department(db, new_department_id)
+    if payload.email is not None and payload.email.strip():
+        new_email = payload.email.strip().lower()
+        if "@" not in new_email:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A valid email is required")
+        if _email_taken(db, new_email, exclude_id=u.id):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A user with that email already exists.")
+
     # Capture pre-update values so we can fire lifecycle check-ins on real
     # changes — manager re-assignment / role move are exactly the moments
     # continuous listening cares about.
@@ -200,9 +273,9 @@ def admin_update_user(
     if payload.designation is not None:
         u.designation = payload.designation.strip() or None
     if payload.department_id is not None:
-        u.department_id = payload.department_id or None
+        u.department_id = new_department_id
     if payload.manager_id is not None:
-        u.manager_id = payload.manager_id or None
+        u.manager_id = new_manager_id
     if payload.role is not None:
         try:
             u.role = UserRole(payload.role)
@@ -215,7 +288,11 @@ def admin_update_user(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid status: {payload.status}")
 
     db.add(u)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Update conflicts with an existing record")
     db.refresh(u)
 
     # Best-effort lifecycle check-ins — failures must not break the PATCH.
@@ -273,12 +350,18 @@ def invite_user(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A valid email is required.")
     if not name:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name is required.")
-    if db.query(User).filter(User.email == email).first():
+    if _email_taken(db, email):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A user with that email already exists.")
     try:
         role = UserRole(payload.role)
     except ValueError:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid role: {payload.role}")
+    if role == UserRole.admin and _role_value(_hr) != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an admin can create admin users")
+    invite_manager_id = _parse_optional_uuid(payload.manager_id, "manager_id")
+    invite_department_id = _parse_optional_uuid(payload.department_id, "department_id")
+    _validate_manager(db, invite_manager_id, None)
+    _validate_department(db, invite_department_id)
 
     temp_password = secrets.token_urlsafe(9)
     user = User(
@@ -287,19 +370,23 @@ def invite_user(
         hashed_password=hash_password(temp_password),
         role=role,
         designation=(payload.designation or "").strip() or None,
-        department_id=payload.department_id or None,
-        manager_id=payload.manager_id or None,
+        department_id=invite_department_id,
+        manager_id=invite_manager_id,
         status=UserStatus.active,
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A user with that email already exists.")
     db.refresh(user)
 
     # Best-effort invite email — never fail the invite if SMTP is unset/broken.
     invite_email_sent = False
     try:
         from ...services.email_sender import send_email_via_smtp
-        login_url = os.getenv("FRONTEND_BASE_URL", "").rstrip("/") + "/login" if os.getenv("FRONTEND_BASE_URL") else "the MARK app"
+        login_url = live_setting("FRONTEND_BASE_URL").rstrip("/") + "/login" if live_setting("FRONTEND_BASE_URL") else "the MARK app"
         send_email_via_smtp(
             to=email,
             subject="You've been invited to MARK",
@@ -334,11 +421,21 @@ def invite_user(
 
 @router.get("", response_model=List[UserListItem])
 def list_users(
+    status_filter: str = Query("active", alias="status", pattern="^(active|inactive|all)$"),
+    q: Optional[str] = Query(None, max_length=100, description="Name/email contains"),
+    limit: int = Query(500, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     _hr: User = Depends(require_roles(["hr", "admin"])),
 ):
     dept = _dept_map(db)
-    users = db.query(User).filter(User.status == UserStatus.active).order_by(User.name).all()
+    query = db.query(User)
+    if status_filter != "all":
+        query = query.filter(User.status == UserStatus(status_filter))
+    if q and q.strip():
+        like = f"%{q.strip().lower()}%"
+        query = query.filter(sa_or(sa_func.lower(User.name).like(like), sa_func.lower(User.email).like(like)))
+    users = query.order_by(User.name).offset(offset).limit(limit).all()
     out: List[UserListItem] = []
     for u in users:
         dname = dept.get(str(u.department_id), "General") if u.department_id else "General"
@@ -568,7 +665,7 @@ def get_user_detail(
     risk = 0
     sentiment_label = "neutral"
     try:
-        rows = employee_insights_for_hr(db, limit=200)
+        rows = employee_insights_for_hr(db, limit=1, user_ids=[u.id])
         match = next((r for r in rows if r.get("id") == str(u.id) or r.get("employee_id") == u.employee_id), None)
         if match:
             risk = int(match.get("risk_score") or 0)

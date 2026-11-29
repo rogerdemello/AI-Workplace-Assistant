@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -6,6 +6,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { getSurveyDetail, submitSurveyResponse, type SurveyDetail, type SurveyQuestionDetail } from "@/lib/api/work";
 import { toast } from "sonner";
+import { scaleBounds } from "@/lib/survey-builder";
 
 interface Props {
   surveyId: string | null;
@@ -19,6 +20,9 @@ export function SurveyResponseDialog({ surveyId, onClose, onSubmitted }: Props) 
   const [anonymous, setAnonymous] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [loading, setLoading] = useState(false);
+  // Parents pass a fresh onClose every render; depending on it would refetch and wipe typed answers.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!surveyId) {
@@ -31,13 +35,13 @@ export function SurveyResponseDialog({ surveyId, onClose, onSubmitted }: Props) 
       setLoading(false);
       if (!detail) {
         toast.error("Could not load survey.");
-        onClose();
+        onCloseRef.current();
         return;
       }
       setSurvey(detail);
       setAnswers({});
     });
-  }, [surveyId, onClose]);
+  }, [surveyId]);
 
   const setAnswer = (questionId: string, value: unknown) => {
     setAnswers((prev) => ({ ...prev, [questionId]: value }));
@@ -137,15 +141,17 @@ function QuestionField({
 }) {
   const required = question.required !== false;
 
-  if (question.type === "rating") {
+  if (question.type === "rating" || question.type === "nps" || question.type === "scale") {
     const numeric = typeof value === "number" ? value : null;
+    const { min, max } = scaleBounds(question);
+    const steps = Array.from({ length: Math.max(0, max - min + 1) }, (_, i) => min + i);
     return (
       <div className="space-y-2">
         <Label className="text-sm">
           {question.question} {required && <span className="text-danger">*</span>}
         </Label>
         <div className="flex flex-wrap gap-1.5">
-          {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+          {steps.map((n) => (
             <button
               key={n}
               type="button"
@@ -164,7 +170,7 @@ function QuestionField({
     );
   }
 
-  if (question.type === "choice" && question.options?.length) {
+  if ((question.type === "choice" || question.type === "single_choice") && question.options?.length) {
     return (
       <div className="space-y-2">
         <Label className="text-sm">

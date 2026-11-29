@@ -1,4 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { lazy, Suspense, useEffect } from "react";
+import { toast } from "sonner";
+import { MARK_API_ERROR_EVENT, type ApiErrorDetail } from "@/lib/api/client";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { Toaster } from "@/components/ui/toaster";
@@ -10,24 +13,45 @@ import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 
 import Landing from "./pages/Landing";
 import Login from "./pages/Login";
-import Employee from "./pages/Employee";
-import Dashboard from "./pages/Dashboard";
-import ChatPage from "./pages/ChatPage";
-import Tickets from "./pages/Tickets";
-import Requests from "./pages/Requests";
-import Employees from "./pages/Employees";
-import EmployeeProfile from "./pages/EmployeeProfile";
-import Manager from "./pages/Manager";
-import Surveys from "./pages/Surveys";
-import EmailAssistant from "./pages/EmailAssistant";
-import Admin from "./pages/Admin";
-import Billing from "./pages/Billing";
-import KnowledgeBase from "./pages/KnowledgeBase";
-import OAuthCallback from "./pages/OAuthCallback";
-import Rooms from "./pages/Rooms";
+const Employee = lazy(() => import("./pages/Employee"));
+const Dashboard = lazy(() => import("./pages/Dashboard"));
+const ChatPage = lazy(() => import("./pages/ChatPage"));
+const Tickets = lazy(() => import("./pages/Tickets"));
+const Requests = lazy(() => import("./pages/Requests"));
+const Employees = lazy(() => import("./pages/Employees"));
+const EmployeeProfile = lazy(() => import("./pages/EmployeeProfile"));
+const Manager = lazy(() => import("./pages/Manager"));
+const Surveys = lazy(() => import("./pages/Surveys"));
+const EmailAssistant = lazy(() => import("./pages/EmailAssistant"));
+const Admin = lazy(() => import("./pages/Admin"));
+const Billing = lazy(() => import("./pages/Billing"));
+const KnowledgeBase = lazy(() => import("./pages/KnowledgeBase"));
+const OAuthCallback = lazy(() => import("./pages/OAuthCallback"));
+const Rooms = lazy(() => import("./pages/Rooms"));
 import NotFound from "./pages/NotFound.tsx";
 
 const queryClient = new QueryClient();
+
+/** One deduplicated toast when the API starts failing, instead of screens silently showing empty data. */
+function ApiErrorNotifier() {
+  useEffect(() => {
+    let last = 0;
+    const onError = (event: Event) => {
+      const { status, path } = (event as CustomEvent<ApiErrorDetail>).detail;
+      if (status === 401) return; // handled by the auth-invalid flow
+      const now = Date.now();
+      if (now - last < 10000) return;
+      last = now;
+      if (status === 403) toast.error("You don't have access to some of this data.");
+      else if (status === 0) toast.error("Can't reach the MARK server. Check your connection and try again.");
+      else if (status === 429) toast.error("Too many requests — please slow down for a moment.");
+      else toast.error(`Something went wrong loading data (${status}).`, { description: path.split("?")[0] });
+    };
+    window.addEventListener(MARK_API_ERROR_EVENT, onError);
+    return () => window.removeEventListener(MARK_API_ERROR_EVENT, onError);
+  }, []);
+  return null;
+}
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
@@ -36,7 +60,9 @@ const App = () => (
         <ChatProvider>
           <Toaster />
           <Sonner />
+          <ApiErrorNotifier />
           <BrowserRouter>
+            <Suspense fallback={<div className="min-h-screen grid place-items-center text-sm text-muted-foreground" role="status">Loading…</div>}>
             <Routes>
               <Route path="/" element={<Landing />} />
               <Route path="/login" element={<Login />} />
@@ -67,7 +93,7 @@ const App = () => (
               <Route
                 path="/tickets"
                 element={
-                  <ProtectedRoute>
+                  <ProtectedRoute roles={["hr", "manager"]}>
                     <Tickets />
                   </ProtectedRoute>
                 }
@@ -99,7 +125,7 @@ const App = () => (
               <Route
                 path="/manager"
                 element={
-                  <ProtectedRoute roles={["manager", "hr"]}>
+                  <ProtectedRoute roles={["manager"]}>
                     <Manager />
                   </ProtectedRoute>
                 }
@@ -162,6 +188,7 @@ const App = () => (
               />
               <Route path="*" element={<NotFound />} />
             </Routes>
+            </Suspense>
             <ChatWidget />
           </BrowserRouter>
         </ChatProvider>

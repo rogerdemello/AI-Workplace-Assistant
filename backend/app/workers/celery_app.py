@@ -16,6 +16,7 @@ The worker process needs the same Python env + DATABASE_URL etc. as the API.
 
 from __future__ import annotations
 
+from ..config import live_setting
 import logging
 import os
 from typing import Any, Callable
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 def _broker_url() -> str | None:
-    raw = os.getenv("CELERY_BROKER_URL", "").strip()
+    raw = live_setting("CELERY_BROKER_URL").strip()
     return raw or None
 
 
@@ -37,7 +38,7 @@ def _broker_url() -> str | None:
 celery = Celery(
     "mark",
     broker=_broker_url() or "memory://",
-    backend=os.getenv("CELERY_RESULT_BACKEND") or None,
+    backend=live_setting("CELERY_RESULT_BACKEND") or None,
     include=["app.workers.tasks"],
 )
 

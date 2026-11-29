@@ -9,6 +9,7 @@ import {
   type WhatsappLinkStatus,
 } from "@/lib/api/whatsapp";
 import { cn } from "@/lib/utils";
+import { parseServerDate } from "@/lib/utils";
 
 export function WhatsappLinkCard() {
   const [status, setStatus] = useState<WhatsappLinkStatus | null>(null);
@@ -91,7 +92,7 @@ export function WhatsappLinkCard() {
             </div>
             {status.linked_at && (
               <div className="text-[11px] text-muted-foreground mt-1">
-                Since {new Date(status.linked_at).toLocaleDateString()}
+                Since {parseServerDate(status.linked_at).toLocaleDateString()}
               </div>
             )}
           </div>

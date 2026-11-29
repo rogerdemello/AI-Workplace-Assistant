@@ -24,7 +24,7 @@ from ..models.ticket import Ticket, TicketPriority, TicketStatus
 from ..services.ticket import TicketService
 
 from ..config import settings
-from ..ai_client import get_ai_client, AzureOpenAIClient, MockAzureOpenAIClient
+from ..ai_client import get_ai_client, AzureOpenAIClient, MockAzureOpenAIClient, fast_model_name
 from ..core.feature_flags import get_feature_flags
 from .intent_classifier import IntentClassifier, get_intent_classifier
 from .sentiment import SentimentService
@@ -42,12 +42,24 @@ from .chat.orchestrator import ConversationOrchestrator
 from .rag.rag_orchestrator import RAGOrchestrator
 from .entity_extractor import get_entity_extractor
 from .health_detector import detect_health_keywords
+from .safety.redact import (
+    INJECTION_REMINDER,
+    prepare_user_text_for_model,
+    redact_pii,
+    sanitize_model_output,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _fast_chat_enabled() -> bool:
     return bool(settings.FAST_CHAT_MODE)
+
+
+
+def message_text_for_policy_rule(msg: str) -> str:
+    """Questions only: a statement like "my expense limit is exceeded" is not a policy lookup."""
+    return msg if "?" in msg else msg + ("?" if re.match(r"^(what|how|when|where|who|can|do|does|is|are)", msg) else "")
 
 
 class SmartChatService:
@@ -79,6 +91,11 @@ class SmartChatService:
         "yes", "yeah", "yep", "ok", "okay", "sure", "thanks", "thank you",
         "no", "nope", "nah", "fine", "cool", "great", "done"
     }
+    _LEAVE_BALANCE_RE = re.compile(
+        r"\b(?:how (?:many|much)|what(?:'s| is)? (?:my|the))\b.{0,30}\b(?:leave|leaves|pto|vacation|days off|time off)\b"
+        r".{0,25}\b(?:left|remaining|do i have|have i|available|balance|i have)\b|\bmy (?:leave|pto|vacation) balance\b",
+        re.IGNORECASE,
+    )
     LEAVE_BALANCE_KEYWORDS = (
         "how many leaves",
         "leave balance",
@@ -148,64 +165,26 @@ class SmartChatService:
         "need a break", "i need a break", "need some time",
     ]
     
-    # FAQ for new hires
-    FAQ_ANSWERS = {
-        # Company basics
-        "who is the ceo": "Our CEO is Alex Thompson. He's been leading the company since 2020.",
-        "who is the founder": "Our founder is Sarah Chen. She started the company in 2018.",
-        "who founded the company": "Our founder is Sarah Chen. She started the company in 2018.",
-        "what does the company do": "We're an AI-powered HR tech company helping businesses automate employee experience and engagement.",
-        "what is the company": "We're an AI-powered HR tech company helping businesses automate employee experience and engagement.",
-        "when was the company founded": "The company was founded in 2018 by Sarah Chen.",
-        "where is the headquarters": "Our headquarters is in San Francisco, CA.",
-        
-        # Work policies
-        "work from home": "Yes! We support flexible work arrangements. Talk to your manager about your WFH schedule.",
-        "wfh policy": "Yes! We support flexible work arrangements. Talk to your manager about your WFH schedule.",
-        "remote work": "Yes! We support flexible work arrangements. Talk to your manager about your WFH schedule.",
-        "hybrid work": "We follow a hybrid model - typically 3 days in office, 2 days remote per week.",
-        "office days": "We follow a hybrid model - typically 3 days in office, 2 days remote per week.",
-        
-        # Hours & attendance
-        "work hours": "Standard work hours are 9 AM to 6 PM, but we're flexible! Core hours are 10 AM to 4 PM.",
-        "what time do i start": "Standard work hours are 9 AM to 6 PM, but we're flexible! Core hours are 10 AM to 4 PM.",
-        "dress code": "We have a casual dress code! Jeans and t-shirts are totally fine.",
-        "what to wear": "We have a casual dress code! Jeans and t-shirts are totally fine.",
-        
-        # Time off
-        "how many leaves do i have": "You get 24 days of paid time off per year, plus sick leave and holidays.",
-        "leave policy": "You get 24 days of paid time off per year, plus sick leave and holidays.",
-        "vacation days": "You get 24 days of paid time off per year, plus sick leave and holidays.",
-        "pto": "You get 24 days of paid time off per year, plus sick leave and holidays.",
-        "sick leave": "Yes, sick leave is separate from your PTO. Take care of yourself!",
-        
-        # Benefits
-        "health insurance": "We offer comprehensive health, dental, and vision insurance for you and your family.",
-        "benefits": "We offer health insurance, 401k matching, stock options, and many other perks!",
-        "401k": "We offer 401k with 4% matching. Enroll through the benefits portal.",
-        
-        # IT & equipment
-        "laptop": "IT will provide your laptop on your first day. Reach out to #it-help for setup.",
-        "equipment": "IT will provide your laptop on your first day. Reach out to #it-help for setup.",
-        "wifi password": "Connect to the guest WiFi network. The password changes monthly - ask your neighbor!",
-        "email setup": "Your email should be ready on day 1. Check your inbox for welcome details.",
-        
-        # Getting started
-        "first day": "On your first day, you'll meet your buddy, complete HR paperwork, and get your equipment set up.",
-        "onboarding": "On your first day, you'll meet your buddy, complete HR paperwork, and get your equipment set up.",
-        "who is my manager": "Check your offer letter or ask in #new-hires channel - your manager should have reached out!",
-        "who is my buddy": "You'll be assigned a buddy on your first day. Check the #new-hires channel for introductions!",
-        
-        # Communication
-        "slack": "Join #general, #random, #new-hires, and your team channel. We're very active on Slack!",
-        "how to contact hr": "You can reach HR via the chat bot, email your HR team, or post in #hr-questions.",
-        "who do i talk to": "For questions, you can ask me, reach out to your HR team, or post in #hr-questions.",
-        
-        # Payroll
-        "payday": "Payday is the 15th and last day of each month. If it falls on a weekend, you'll get it the Friday before.",
-        "when do i get paid": "Payday is the 15th and last day of each month. If it falls on a weekend, you'll get it the Friday before.",
-    }
-    
+    # Company facts (CEO, headquarters, payday, benefits, dress code, ...) used to be
+    # hard-coded here and were invented. They now come ONLY from the policy knowledge
+    # base (RAG) or from operator-supplied real facts in COMPANY_FAQ_JSON; otherwise the
+    # bot says the information is not available. Questions that look like company-fact
+    # lookups are routed to the policy handler so a model never improvises an answer.
+    COMPANY_FACT_RE = re.compile(
+        r"\b(?:who(?:'s| is| are| was)\s+(?:the\s+|our\s+)?(?:ceo|cto|cfo|coo|founders?|chairman|chairperson|md|managing director|president)"
+        r"|who\s+founded|when\s+was\s+(?:the\s+)?company\s+founded|where\s+is\s+(?:the\s+|our\s+)?(?:headquarters|hq|head office|office)"
+        r"|headquarters|company\s+(?:address|revenue|size|history|mission|values)"
+        r"|how\s+many\s+employees|dress\s*code|wi-?fi\s+password|pay\s*day|when\s+(?:do|will)\s+i\s+get\s+paid"
+        r"|(?:401\s*k|provident\s+fund|pf\b|gratuity|stock\s+options?|esop|health\s+insurance|dental|maternity|paternity)"
+        r"|(?:work(?:ing)?\s+hours|office\s+hours|office\s+timings?|core\s+hours)"
+        r"|(?:hybrid|remote\s+work|work\s+from\s+home|wfh)\s+(?:policy|rules?|days?)"
+        r"|(?:leave|pto|vacation|holiday|sick\s+leave|notice\s+period|probation)\s+(?:policy|policies|entitlement|rules?)"
+        r"|how\s+many\s+(?:days|leaves?)\s+(?:of\s+|for\s+)?(?:sick|casual|annual|paid|maternity|paternity|earned|privilege|bereavement)"
+        r"|(?:entitled|entitlement)\s+(?:to|for)"
+        r"|(?:what\s+is|what's|tell\s+me\s+about|explain)\s+(?:the\s+|our\s+)?[a-z ]{0,30}policy)\b",
+        re.IGNORECASE,
+    )
+
     # Strong intent keywords that trigger flow switching when explicitly expressed
     STRONG_INTENT_KEYWORDS = {
         # Resignation / leaving role (not annual-leave / PTO)
@@ -313,6 +292,13 @@ class SmartChatService:
         "goodbye": "general_query",
         "see you": "general_query",
     }
+
+    # Short social openers/closers: only treated as intent switches when the whole
+    # message is basically that word ("hi", "thanks!", "bye then"), never as a
+    # substring of a longer sentence ("this", "which", "hiring" contain "hi").
+    _SOCIAL_BREAKERS = frozenset({
+        "hi", "hello", "hey", "thanks", "thank you", "bye", "goodbye", "see you",
+    })
 
     # Mapping from intent to flow name (only intents that need a multi-step flow)
     INTENT_TO_FLOW = {
@@ -432,6 +418,14 @@ class SmartChatService:
         if not msg:
             return classified_intent
 
+        # Data Assist read-only lookups (payslip summary, days worked, next holiday) are
+        # answered from real rows by the advisor handlers; never a document flow or policy.
+        if classified_intent in {"document_request", "policy_query", "general_query", "help_request", "leave_balance"}:
+            from .advisors.registry import is_data_lookup
+
+            if is_data_lookup(msg):
+                return "general_query"
+
         # Reminder keywords — high confidence regardless of classified intent
         if any(keyword in msg for keyword in ("set alarm", "set reminder", "remind me", "remind me to")):
             return "reminder"
@@ -439,6 +433,23 @@ class SmartChatService:
         if classified_intent in {"ticket_create", "complaint"}:
             if any(keyword in msg for keyword in self.LEAVE_BALANCE_KEYWORDS):
                 return "leave_balance"
+
+        # "How many leave days do I have left?" (no "leaves" token) is a balance query.
+        if classified_intent in {"general_query", "help_request", "policy_query"} and self._LEAVE_BALANCE_RE.search(msg):
+            return "leave_balance"
+
+        # Company-fact lookups go to the policy handler (KB or "not available"),
+        # never to free-form generation, which would invent an answer.
+        if classified_intent in {"general_query", "help_request"} and self.is_company_fact_question(msg):
+            return "policy_query"
+
+        # Rule/limit questions ("meal expense limit", "carry over days", "how long is
+        # parental leave") are policy questions even when the classifier has no model.
+        if classified_intent in {"general_query", "help_request"} and re.search(
+            r"\b(limit|reimburs\w*|allowance|eligib\w*|entitle\w*|carry ?over|accru\w*|how (?:long|many|much)\b.*\b(leave|days|weeks|notice|probation|maternity|paternity|parental))\b",
+            msg,
+        ) and "?" in message_text_for_policy_rule(msg):
+            return "policy_query"
 
         # "work from home" is both a leave type and a shift-change request. While the
         # leave flow is asking for the type, a bare answer is answering that question.
@@ -471,23 +482,96 @@ class SmartChatService:
         return random.choice(self.WELLNESS_TIPS)
 
     def detect_faq(self, message: str) -> Optional[str]:
-        message_lower = message.lower().strip()
-        for question, answer in self.FAQ_ANSWERS.items():
-            if question in message_lower:
-                return answer
+        """Answer from operator-supplied real facts only (COMPANY_FAQ_JSON); else None."""
+        raw = (getattr(settings, "COMPANY_FAQ_JSON", "") or "").strip()
+        if not raw:
+            return None
+        try:
+            facts = json.loads(raw)
+        except (ValueError, TypeError):
+            logger.warning("COMPANY_FAQ_JSON is not valid JSON; ignoring")
+            return None
+        if not isinstance(facts, dict):
+            return None
+        text = (message or "").lower().strip()
+        for phrase, answer in facts.items():
+            p = str(phrase).lower().strip()
+            if p and re.search(r"(?<![\w])" + re.escape(p) + r"(?![\w])", text) and answer:
+                return str(answer)
         return None
+
+    def is_company_fact_question(self, message: str) -> bool:
+        return bool(self.COMPANY_FACT_RE.search(message or ""))
 
     def should_offer_wellness_tip(self, message_count: int) -> bool:
         """Determine if wellness tip should be offered based on conversation length."""
         return message_count > 0 and message_count % 15 == 0
     
+    @classmethod
+    def _strong_intent_patterns(cls):
+        cached = cls.__dict__.get("_strong_patterns_cache")
+        if cached is None:
+            cached = [
+                (kw, intent, re.compile(r"(?<![\w])" + re.escape(kw) + r"(?:s|es)?(?![\w])"))
+                for kw, intent in cls.STRONG_INTENT_KEYWORDS.items()
+                if kw not in cls._SOCIAL_BREAKERS
+            ]
+            cls._strong_patterns_cache = cached
+        return cached
+
+    _KB_PERSONAL_RE = re.compile(
+        r"(my (?:payslip|salary|attendance|leave balance|balance|skills|reminders?|tickets?|requests?)|"
+        r"how many days did i|did i work|last payslip|next holiday|my next)",
+    )
+    _KB_STOPWORDS = frozenset(
+        "the a an is are was were be do does did will would could should can what when where who whom which how why "
+        "much many i me my we you your our of in on at to for from with by and or not it this that there any get have has "
+        "about tell please also".split()
+    )
+
+    def _kb_first_answer(self, message: str) -> Optional[str]:
+        """Offline policy-first routing: with no live model the intent classifier is blind,
+        so a question whose terms clearly appear in an uploaded policy gets answered from it."""
+        try:
+            from ..ai_client import is_live
+            if is_live():
+                return None
+            text = (message or "").strip().lower()
+            if len(text) < 8 or self._KB_PERSONAL_RE.search(text):
+                return None
+            terms = {t for t in re.findall(r"[a-z0-9]+", text) if len(t) > 2 and t not in self._KB_STOPWORDS}
+            if len(terms) < 2:
+                return None
+            from .rag_retrieve import RAGRetrieveService
+            hits = RAGRetrieveService(self.db).search(message, top_k=1)
+            if not hits:
+                return None
+            content = hits[0].get("content", "").lower()
+            overlap = {t for t in terms if t in content}
+            if len(overlap) >= 2 and len(overlap) >= max(2, len(terms) // 2):
+                return self._handle_policy_query(message)
+        except Exception as exc:  # never break chat over a routing optimisation
+            logger.debug("kb-first routing skipped: %s", exc)
+        return None
+
     def _detect_strong_intent(self, message: str) -> Optional[str]:
-        message_lower = message.lower()
-        for keyword, intent in self.STRONG_INTENT_KEYWORDS.items():
-            if keyword in message_lower:
+        message_lower = (message or "").lower()
+        from .advisors.registry import is_data_lookup
+
+        if is_data_lookup(message_lower):
+            return None
+        # Whole-message social phrases first (word count capped).
+        stripped = re.sub(r"[^\w\s']", " ", message_lower).split()
+        if 0 < len(stripped) <= 4:
+            joined = " ".join(stripped)
+            for kw in self._SOCIAL_BREAKERS:
+                if joined == kw or joined.startswith(kw + " "):
+                    return self.STRONG_INTENT_KEYWORDS[kw]
+        for kw, intent, rx in self._strong_intent_patterns():
+            if rx.search(message_lower):
                 return intent
         return None
-    
+
     def _get_flow_for_intent(self, intent: str) -> Optional[str]:
         return self.INTENT_TO_FLOW.get(intent)
 
@@ -586,7 +670,9 @@ class SmartChatService:
             if r.start_date and r.end_date
         )
         # Standard annual entitlement (can be made configurable)
-        ANNUAL_ENTITLEMENT = 24
+        from ..config import live_setting
+
+        ANNUAL_ENTITLEMENT = int(live_setting("ANNUAL_LEAVE_DAYS"))
         remaining = max(0, ANNUAL_ENTITLEMENT - days_taken)
         pending = sum(1 for r in taken_rows if r.status == LeaveStatus.pending)
 
@@ -924,70 +1010,78 @@ class SmartChatService:
             return f"({data.get('document_type')})"
         return ""
 
+    #: Offered after a policy answer that found nothing; a following "yes" raises an HR ticket.
+    HR_HANDOFF_KEY = "_pending_hr_handoff"
+
     def _handle_policy_query(self, message: str) -> str:
-        """Handle policy query using RAG."""
+        """Answer policy / company-fact questions ONLY from real sources.
+
+        Order: operator-supplied facts (COMPANY_FAQ_JSON) -> RAG over uploaded policy
+        documents -> an honest "I couldn't find this". Nothing is ever invented.
+        """
+        faq_hit = self.detect_faq(message)
+        if faq_hit:
+            return faq_hit
+
         if not get_feature_flags().enable_rag:
             return (
-                "Looks like policy search is off right now. "
-                "Tell me if it's leave, remote work, payroll, or benefits — I'll share the usual gist, or loop in HR."
-            )
-
-        if _fast_chat_enabled():
-            faq_hit = self.detect_faq(message)
-            if faq_hit:
-                return faq_hit
-            ml = (message or "").lower()
-            if any(k in ml for k in ("leave policy", "pto policy", "vacation policy", "how many leave")):
-                return (
-                    "Looks like I can't pull the handbook right now — generally, paid leave needs your manager's approval. "
-                    "Want HR to confirm the exact wording for you?"
-                )
-            if any(k in ml for k in ("remote", "wfh", "work from home", "hybrid")):
-                return (
-                    "I can't load the doc right now — most teams allow flexible WFH with your manager's alignment. "
-                    "Want me to flag HR to confirm your team's rule?"
-                )
-            if any(k in ml for k in ("payroll", "pay day", "payday", "salary")):
-                return (
-                    "Docs are slow to load — payroll dates depend on your payroll calendar (often mid-month and month-end). "
-                    "Want a quick HR ticket to confirm yours?"
-                )
-            if "benefit" in ml or "insurance" in ml or "401" in ml:
-                return (
-                    "I can't pull benefits text right now — your portal usually has the latest. "
-                    "Want me to connect you to HR for specifics?"
-                )
-            return (
-                "Looks like I can't pull that policy right now. "
-                "Tell me if it's about leave, remote work, payroll, or benefits — I'll give the usual gist, or loop in HR for the official line."
+                "Policy search is switched off right now, so I can't look that up. "
+                "I can raise the question with HR so you get the official answer. Would you like me to?"
             )
 
         try:
             result = RAGOrchestrator(self.db, use_mock=self.use_mock).ask(message)
-
-            response = result.get("answer", "")
-            citations = result.get("citations", [])
-
-            if citations:
-                # Render as a "Sources:" footer with bullet items rather than
-                # bracketed inline text — much easier to scan and matches the
-                # source-attribution UX promised in the roadmap.
-                # Dedupe in case the LLM cited the same chunk twice.
-                seen = []
-                for c in citations:
-                    if c and c not in seen:
-                        seen.append(c)
-                if seen:
-                    response += "\n\nSources:\n" + "\n".join(f"• {c}" for c in seen)
-
-            return response
         except Exception as e:
             logger.error(f"RAG query failed: {e}")
             return (
-                "Happy to help with that policy question. "
-                "Give me a moment and I'll look it up for you."
+                "I can't search the policy documents right now. Please try again in a moment, "
+                "or I can raise the question with HR. Would you like me to?"
             )
-    
+
+        response = result.get("answer", "") or ""
+        citations = result.get("citations", [])
+
+        if result.get("offer_hr_handoff"):
+            self.flow_context[self.HR_HANDOFF_KEY] = {
+                "question": message.strip()[:500],
+                "category": "hr",
+                "label": "question",
+            }
+
+        seen: List[str] = []
+        for c in citations:
+            if c and c not in seen:
+                seen.append(c)
+        if seen:
+            response += "\n\nSources:\n" + "\n".join(f"- {c}" for c in seen)
+        return response
+
+    def _complete_hr_handoff(self, pending) -> str:
+        """Raise an unanswered question (policy -> HR, IT problem -> IT) as a ticket."""
+        if isinstance(pending, str):
+            pending = {"question": pending, "category": "hr", "label": "question"}
+        question = str(pending.get("question") or "")
+        category = str(pending.get("category") or "hr")
+        owner = "IT helpdesk" if category == "it" else "HR"
+        prefix = "IT issue" if category == "it" else "Policy question (not found in documents)"
+        try:
+            ticket, is_new = TicketService(self.db).create_ticket_with_dedup(
+                user_id=self.user_id,
+                query=f"{prefix}: {question}",
+                category=category,
+                priority=TicketPriority.low if category == "hr" else TicketPriority.medium,
+                is_anonymous=False,
+            )
+        except Exception as exc:
+            logger.warning(f"Handoff ticket failed: {exc}")
+            return f"I couldn't raise that with {owner} just now. Please try again in a moment."
+        ref = str(ticket.id)[:8]
+        if not is_new:
+            return f"You already have a similar request open with {owner} (#{ref}), so I haven't created a duplicate."
+        if category == "it":
+            return f"Done. I've raised an IT ticket and the helpdesk will follow up (reference #{ref})."
+        return f"Done. I've asked HR and they'll reply with the official answer (reference #{ref})."
+
     def _handle_benefits_query(self, message: str) -> str:
         """Handle benefits questions using RAG."""
         return self._handle_policy_query(message)
@@ -1252,6 +1346,14 @@ class SmartChatService:
             return "mild"
         return None
     
+    def _guard_model_input(self, message: str, system_prompt: str):
+        """Mask IDs (Aadhaar/PAN/card/...) and harden the prompt against injection."""
+        prepared = prepare_user_text_for_model(message)
+        if prepared.injection and getattr(settings, "AI_INJECTION_GUARD", True):
+            system_prompt = system_prompt + INJECTION_REMINDER
+        text = prepared.text if getattr(settings, "AI_REDACT_PII", True) else message
+        return text, system_prompt
+
     def _recent_messages_for_llm(self, limit: int = 8) -> List[Dict[str, str]]:
         """Recent persisted turns in chronological order as LLM message dicts.
 
@@ -1276,6 +1378,8 @@ class SmartChatService:
                 if not text:
                     continue
                 role = "user" if m.sender == _MS.user else "assistant"
+                if getattr(settings, "AI_REDACT_PII", True):
+                    text = redact_pii(text).text
                 history.append({"role": role, "content": text})
             return history
         except Exception as exc:
@@ -1284,6 +1388,11 @@ class SmartChatService:
 
     def _handle_general_query(self, message: str, sentiment: str, mode: str) -> str:
         """Handle general queries using AI."""
+        if isinstance(self.ai_client, MockAzureOpenAIClient):
+            return (
+                "I'm running in demo mode without an AI model, so I can't chat freely. "
+                "I can still help with leave, tickets, reminders and policy questions - what do you need?"
+            )
         try:
             # Build context-aware prompt
             user_name = self.user_context.get("user_name")
@@ -1298,23 +1407,27 @@ class SmartChatService:
             )
 
             history = self._recent_messages_for_llm(limit=8)
+            safe_message, system_prompt = self._guard_model_input(message, system_prompt)
+            if getattr(self, "_advisor_hint", ""):
+                system_prompt += "\n\nDOMAIN GUIDANCE: " + self._advisor_hint
             response = self.ai_client.chat_completion(
                 messages=[
                     {"role": "system", "content": system_prompt},
                     *history,
-                    {"role": "user", "content": message},
+                    {"role": "user", "content": safe_message},
                 ],
                 temperature=0.4,
-                max_tokens=140
+                max_tokens=300
             )
 
-            return response["choices"][0]["message"]["content"]
-            
+            reply = sanitize_model_output((response["choices"][0]["message"]["content"] or "").strip())
+            return reply or "I'm here. What would you like to get done?"
+
         except Exception as e:
             logger.error(f"AI response generation failed: {e}")
             return (
-                "I am here for you. "
-                "What do you want to get done right now?"
+                "I'm having trouble reaching my language service right now. "
+                "I can still help with leave, tickets, reminders and policy questions - what do you need?"
             )
 
     def stream_general_query_tokens(self, message: str, sentiment: str, mode: str):
@@ -1329,15 +1442,18 @@ class SmartChatService:
             mode=mode,
         )
         history = self._recent_messages_for_llm(limit=8)
+        safe_message, system_prompt = self._guard_model_input(message, system_prompt)
+        if getattr(self, "_advisor_hint", ""):
+            system_prompt += "\n\nDOMAIN GUIDANCE: " + self._advisor_hint
         return self.ai_client.chat_completion_stream(
             messages=[
                 {"role": "system", "content": system_prompt},
                 *history,
-                {"role": "user", "content": message},
+                {"role": "user", "content": safe_message},
             ],
             temperature=0.4,
-            max_tokens=140,
-            deployment=settings.AZURE_OPENAI_FAST_DEPLOYMENT or None,
+            max_tokens=300,
+            deployment=fast_model_name(),
         )
 
     def stream_non_flow_intent_tokens(self, intent: str, message: str, sentiment: str, mode: str):
@@ -1359,7 +1475,7 @@ class SmartChatService:
                 ],
                 temperature=0.3,
                 max_tokens=120,
-                deployment=settings.AZURE_OPENAI_FAST_DEPLOYMENT or None,
+                deployment=fast_model_name(),
             )
 
         if intent_key == "email_draft":
@@ -1376,7 +1492,7 @@ class SmartChatService:
                 ],
                 temperature=0.35,
                 max_tokens=140,
-                deployment=settings.AZURE_OPENAI_FAST_DEPLOYMENT or None,
+                deployment=fast_model_name(),
             )
 
         if intent_key in {"policy_query", "benefits_question"}:
@@ -1421,6 +1537,11 @@ class SmartChatService:
             output = re.sub(old, new, output, flags=re.IGNORECASE)
         return output
 
+    #: Reply kinds: "free" = model/persona chat (concise-style shaping applies);
+    #: "structured" = deterministic handlers, flow prompts and confirmations, RAG
+    #: answers and crisis replies, which must reach the user intact.
+    FREE_CHAT_INTENTS = {"general_query", "help_request", "email_draft", "greeting", "emotional", "appreciation"}
+
     def _finalize_response(
         self,
         response: str,
@@ -1429,15 +1550,23 @@ class SmartChatService:
         mode: str,
         message_count: int = 0,
         source_message: str = "",
+        free_chat: Optional[bool] = None,
     ) -> str:
-        cleaned = " ".join((response or "").split())
+        if free_chat is None:
+            free_chat = intent in self.FREE_CHAT_INTENTS
+        # Normalise whitespace per line so lists, bullets and the Sources footer survive.
+        lines = [" ".join(line.split()) for line in (response or "").splitlines()]
+        cleaned = "\n".join(lines).strip()
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         cleaned = self._strip_robotic_phrasing(cleaned)
         if not cleaned:
             return "I am here with you. What do you need right now?"
 
-        # Preserve ticket references before truncating
-        ticket_ref_match = re.search(r"Reference:\s*#[A-Za-z0-9\-]+", cleaned)
-        ticket_ref = ticket_ref_match.group(0) if ticket_ref_match else None
+        if not free_chat:
+            # Deterministic replies are never capped, prefixed or truncated.
+            if sentiment == "negative" and intent in {"resignation_support"}:
+                cleaned = self._append_eap_offer(cleaned, source_message=source_message)
+            return cleaned
 
         if mode == "support" and not self._has_empathy_prefix(cleaned):
             prefix = "That sounds hard."
@@ -1445,16 +1574,13 @@ class SmartChatService:
                 prefix = "That sounds really frustrating."
             cleaned = f"{prefix} {cleaned}"
 
-        sentence_limit = 3 if intent in {"policy_query", "benefits_question"} else 2
-        cleaned = self._limit_sentences(cleaned, sentence_limit)
+        cleaned = self._limit_sentences(cleaned, 4)
         cleaned = self._ensure_single_question(cleaned)
 
-        if len(cleaned) > 420:
-            cleaned = cleaned[:419].rstrip() + "."
-
-        # Append ticket reference back if it was truncated out
-        if ticket_ref and ticket_ref not in cleaned:
-            cleaned = f"{cleaned}\n{ticket_ref}"
+        if len(cleaned) > 700:
+            cut = cleaned[:700]
+            end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+            cleaned = (cut[: end + 1] if end > 200 else cut.rstrip() + "...")
 
         if sentiment == "negative":
             cleaned = self._append_eap_offer(cleaned, source_message=source_message)
@@ -1463,7 +1589,7 @@ class SmartChatService:
             cleaned = f"{cleaned} {self.get_wellness_tip()}"
 
         return cleaned
-    
+
     def _append_eap_offer(self, response: str, source_message: str = "") -> str:
         if not self.eap_triggered(source_message):
             return response
@@ -1559,9 +1685,13 @@ class SmartChatService:
                     temperature=0.5,
                     max_tokens=120
                 )
-                compressed = result["choices"][0]["message"]["content"]
-                if compressed and len(compressed) > 10:
-                    return compressed.strip()
+                compressed = (result["choices"][0]["message"]["content"] or "").strip()
+                if (
+                    compressed
+                    and len(compressed) > 10
+                    and not compressed.lower().startswith("mock response")
+                ):
+                    return compressed
             except Exception as e:
                 logger.warning(f"Response compression failed: {e}")
 

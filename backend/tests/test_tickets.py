@@ -135,7 +135,7 @@ class TestGetTicket:
 class TestUpdateTicket:
     """Tests for updating ticket endpoint."""
 
-    def test_update_ticket_status(self, client, test_user, auth_headers):
+    def test_update_ticket_status(self, client, test_user, auth_headers, hr_auth_headers):
         """Test updating ticket status."""
         # Create a ticket first
         create_response = client.post("/api/v1/tickets", headers=auth_headers, json={
@@ -147,14 +147,14 @@ class TestUpdateTicket:
         
         response = client.patch(
             f"/api/v1/tickets/{ticket_id}",
-            headers=auth_headers,
+            headers=hr_auth_headers,
             json={"status": "in_progress"}
         )
         assert response.status_code == status.HTTP_200_OK
         data = response.json()
         assert data["status"] == "in_progress"
 
-    def test_update_ticket_priority(self, client, test_user, auth_headers):
+    def test_update_ticket_priority(self, client, test_user, auth_headers, hr_auth_headers):
         """Test updating ticket priority."""
         # Create a ticket first
         create_response = client.post("/api/v1/tickets", headers=auth_headers, json={
@@ -166,14 +166,14 @@ class TestUpdateTicket:
         
         response = client.patch(
             f"/api/v1/tickets/{ticket_id}",
-            headers=auth_headers,
+            headers=hr_auth_headers,
             json={"priority": "high"}
         )
         assert response.status_code == status.HTTP_200_OK
         data = response.json()
         assert data["priority"] == "high"
 
-    def test_update_ticket_to_resolved(self, client, test_user, auth_headers):
+    def test_update_ticket_to_resolved(self, client, test_user, auth_headers, hr_auth_headers):
         """Test resolving a ticket."""
         # Create a ticket first
         create_response = client.post("/api/v1/tickets", headers=auth_headers, json={
@@ -185,7 +185,7 @@ class TestUpdateTicket:
         
         response = client.patch(
             f"/api/v1/tickets/{ticket_id}",
-            headers=auth_headers,
+            headers=hr_auth_headers,
             json={"status": "resolved"}
         )
         assert response.status_code == status.HTTP_200_OK

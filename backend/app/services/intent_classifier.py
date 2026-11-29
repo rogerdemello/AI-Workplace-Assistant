@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Tuple, Union
 from datetime import datetime
 
 from ..ai_client import get_ai_client, AzureOpenAIClient, MockAzureOpenAIClient
+from ..ai_client.json_utils import parse_json_object
 from ..config import settings
 from ..core.time import utcnow_naive
 from .hr_personality import FRIENDLY_SYSTEM_PROMPT, EMOTIONALLY_AWARE_PROMPT
@@ -385,12 +386,15 @@ Remember: Be friendly and empathetic in your reasoning."""
                     },
                     {"role": "user", "content": message}
                 ],
-                temperature=0.3,
-                max_tokens=300
+                temperature=0.0,
+                max_tokens=300,
+                response_format={"type": "json_object"},
             )
 
             content = response["choices"][0]["message"]["content"]
-            result = json.loads(content)
+            result = parse_json_object(content)
+            if result is None:
+                raise json.JSONDecodeError("no JSON object in reply", content or "", 0)
 
             return {
                 "intent": result.get("intent", "general_query"),

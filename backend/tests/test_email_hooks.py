@@ -37,7 +37,7 @@ def test_email_draft_triggers_webhook_event(client, auth_headers, monkeypatch):
     assert captured.get("payload", {}).get("email_type") == "general"
 
 
-def test_email_send_triggers_webhook_event(client, auth_headers, monkeypatch):
+def test_email_send_triggers_webhook_event(client, hr_auth_headers, monkeypatch):
     from app.api.v1 import email as email_api
 
     captured = {}
@@ -58,7 +58,7 @@ def test_email_send_triggers_webhook_event(client, auth_headers, monkeypatch):
 
     response = client.post(
         "/api/v1/email/send",
-        headers=auth_headers,
+        headers=hr_auth_headers,
         json={
             "to": "team@example.com",
             "subject": "Weekly update",

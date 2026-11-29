@@ -30,10 +30,20 @@ export interface FlowState {
   policyTopic?: string;
 }
 
+export interface AdvisorInfo {
+  key: string;
+  label: string;
+  persona?: "assistant" | "advisor" | "friend" | string;
+}
+
 export interface ChatRecord {
   id: string;
   role: "user" | "assistant";
   text: string;
+  /** Which MARK advisor (policy, leave, payroll, wellbeing…) produced this reply. */
+  advisor?: AdvisorInfo;
+  /** ISO code of the language MARK replied in (when the server reports it). */
+  language?: string;
 }
 
 export interface ControlState {

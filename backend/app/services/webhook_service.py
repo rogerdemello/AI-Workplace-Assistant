@@ -9,6 +9,7 @@ import httpx
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func, and_
 
+from ..models.user import User, UserRole, UserStatus
 from ..models.webhook import Webhook, WebhookDelivery, WebhookEventType, WebhookStatus, SlackIntegration
 from ..core.time import utcnow_naive
 
@@ -100,6 +101,33 @@ class WebhookDeliveryRecord:
         }
 
 
+_EXECUTOR = None
+
+
+def _executor():
+    global _EXECUTOR
+    if _EXECUTOR is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="webhook")
+    return _EXECUTOR
+
+
+def _deliver_in_background(webhook_ids, event_type, payload) -> None:
+    import logging
+    from ..database import SessionLocal
+    db = SessionLocal()
+    try:
+        svc = WebhookService(db)
+        for wid in webhook_ids:
+            hook = db.query(Webhook).filter(Webhook.id == UUID(wid)).first()
+            if hook is not None:
+                svc._deliver_webhook(hook, event_type, payload)
+    except Exception:
+        logging.getLogger(__name__).warning("Background webhook delivery failed", exc_info=True)
+    finally:
+        db.close()
+
+
 class WebhookService:
     def __init__(self, db: Session):
         self.db = db
@@ -132,7 +160,9 @@ class WebhookService:
         self.db.commit()
         self.db.refresh(webhook)
         
-        return self._record_from_model(webhook)
+        record = self._record_from_model(webhook)
+        record.secret_once = secret
+        return record
     
     def get_webhooks(self, user_id: UUID, event_type: Optional[str] = None) -> List[WebhookRecord]:
         query = self.db.query(Webhook).filter(Webhook.user_id == user_id)
@@ -210,13 +240,22 @@ class WebhookService:
 
         delivery_records: List[WebhookDeliveryRecord] = []
 
-        webhooks = self.db.query(Webhook).filter(
-            and_(
-                Webhook.event_type == event_type,
-                Webhook.is_active == True,
-                Webhook.status == WebhookStatus.ACTIVE.value,
+        # Webhooks are organisation-level integrations: only those still owned by an
+        # active HR/admin user fire (a demoted or deactivated owner stops receiving).
+        webhooks = (
+            self.db.query(Webhook)
+            .join(User, User.id == Webhook.user_id)
+            .filter(
+                and_(
+                    Webhook.event_type == event_type,
+                    Webhook.is_active == True,
+                    Webhook.status == WebhookStatus.ACTIVE.value,
+                    User.status == UserStatus.active,
+                    User.role.in_([UserRole.hr, UserRole.admin]),
+                )
             )
-        ).all()
+            .all()
+        )
 
         if has_broker():
             # Dispatch each delivery to its own worker slot so one slow
@@ -233,6 +272,14 @@ class WebhookService:
                         delivery_records.append(delivery)
             return delivery_records
 
+        from ..config import live_setting
+        if webhooks and not live_setting("TESTING"):
+            # No broker: deliver on a small background pool so slow receivers
+            # never hold the request thread. Each job uses its own DB session.
+            ids = [str(w.id) for w in webhooks]
+            _executor().submit(_deliver_in_background, ids, event_type, payload)
+            return delivery_records
+
         for webhook in webhooks:
             delivery = self._deliver_webhook(webhook, event_type, payload)
             if delivery:
@@ -240,86 +287,88 @@ class WebhookService:
 
         return delivery_records
     
-    async def _deliver_webhook_async(self, webhook: Webhook, event_type: str, payload: Dict) -> WebhookDeliveryRecord:
-        delivery = WebhookDelivery(
-            webhook_id=webhook.id,
-            event_type=event_type,
-            payload=json.dumps(payload),
-            method=webhook.method or "POST"
-        )
-        self.db.add(delivery)
-        
-        webhook.total_requests += 1
-        webhook.last_triggered_at = utcnow_naive()
-        
-        try:
-            headers = {
-                "Content-Type": "application/json",
-                "X-Webhook-Event": event_type,
-                "X-Webhook-ID": str(webhook.id)
-            }
-            
-            if webhook.secret:
-                payload_str = json.dumps(payload)
-                signature = hmac.new(
-                    webhook.secret.encode(),
-                    payload_str.encode(),
-                    hashlib.sha256
-                ).hexdigest()
-                headers["X-Webhook-Signature"] = f"sha256={signature}"
-            
-            custom_headers = {}
-            if webhook.headers:
-                custom_headers = json.loads(webhook.headers)
-            headers.update(custom_headers)
-            
-            method = webhook.method or "POST"
-            async with httpx.AsyncClient() as client:
-                response = await client.request(
-                    method=method,
-                    url=webhook.url,
-                    json=payload if method == "POST" else None,
-                    headers=headers,
-                    timeout=30.0
-                )
-            
-            delivery.status_code = response.status_code
-            delivery.response_body = response.text[:2000] if response.text else None
-            delivery.is_successful = 200 <= response.status_code < 300
-            delivery.attempt += 1
-            
-            if delivery.is_successful:
-                webhook.successful_requests += 1
-                webhook.last_successful_at = utcnow_naive()
-            else:
-                webhook.failed_requests += 1
-                webhook.last_failed_at = utcnow_naive()
-                webhook.last_error = f"HTTP {response.status_code}"
-        
-        except Exception as e:
-            delivery.is_successful = False
-            delivery.error_message = str(e)[:500]
-            delivery.attempt += 1
-            webhook.failed_requests += 1
-            webhook.last_failed_at = utcnow_naive()
-            webhook.last_error = str(e)[:500]
-        
-        delivery.completed_at = utcnow_naive()
-        self.db.commit()
-        self.db.refresh(delivery)
-        
-        return self._record_from_delivery(delivery)
-    
     def _deliver_webhook(self, webhook: Webhook, event_type: str, payload: Dict) -> Optional[WebhookDeliveryRecord]:
-        import asyncio
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                return None
-            return asyncio.run(self._deliver_webhook_async(webhook, event_type, payload))
-        except RuntimeError:
-            return asyncio.run(self._deliver_webhook_async(webhook, event_type, payload))
-    
+        """Deliver one event synchronously with a short timeout and persist the attempt.
+
+        The target is re-validated at send time (a hostname may have started
+        resolving to an internal address since the webhook was created), redirects
+        are never followed, and only a bounded number of retries are made.
+        """
+        from .url_safety import UnsafeURLError, validate_outbound_url
+
+        max_attempts = 1 + max(0, min(int(webhook.max_retries or 0), 5))
+        method = (webhook.method or "POST").upper()
+        if method not in ("POST", "PUT", "PATCH"):
+            method = "POST"
+        body = json.dumps(payload, default=str)
+        headers = {
+            "Content-Type": "application/json",
+            "X-Webhook-Event": event_type,
+            "X-Webhook-ID": str(webhook.id),
+        }
+        if webhook.secret:
+            signature = hmac.new(webhook.secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+            headers["X-Webhook-Signature"] = f"sha256={signature}"
+        if webhook.headers:
+            try:
+                for k, v in json.loads(webhook.headers).items():
+                    headers.setdefault(str(k), str(v))
+            except Exception:
+                pass
+
+        last: Optional[WebhookDelivery] = None
+        for attempt_no in range(1, max_attempts + 1):
+            delivery = WebhookDelivery(
+                webhook_id=webhook.id,
+                event_type=event_type,
+                payload=body,
+                method=method,
+                attempt=attempt_no,
+                is_successful=False,
+            )
+            self.db.add(delivery)
+            webhook.total_requests = (webhook.total_requests or 0) + 1
+            webhook.last_triggered_at = utcnow_naive()
+            try:
+                validate_outbound_url(webhook.url)
+                response = httpx.request(
+                    method, webhook.url, content=body, headers=headers,
+                    timeout=httpx.Timeout(5.0, connect=3.0), follow_redirects=False,
+                )
+                delivery.status_code = response.status_code
+                delivery.response_body = response.text[:2000] if response.text else None
+                delivery.is_successful = 200 <= response.status_code < 300
+                if delivery.is_successful:
+                    webhook.successful_requests = (webhook.successful_requests or 0) + 1
+                    webhook.last_successful_at = utcnow_naive()
+                else:
+                    webhook.failed_requests = (webhook.failed_requests or 0) + 1
+                    webhook.last_failed_at = utcnow_naive()
+                    webhook.last_error = f"HTTP {response.status_code}"
+            except UnsafeURLError as exc:
+                delivery.error_message = f"Blocked: {exc}"[:500]
+                webhook.failed_requests = (webhook.failed_requests or 0) + 1
+                webhook.last_failed_at = utcnow_naive()
+                webhook.last_error = delivery.error_message
+                delivery.completed_at = utcnow_naive()
+                self.db.commit()
+                last = delivery
+                break  # never retry a blocked target
+            except Exception as exc:
+                delivery.error_message = f"{type(exc).__name__}: {exc}"[:500]
+                webhook.failed_requests = (webhook.failed_requests or 0) + 1
+                webhook.last_failed_at = utcnow_naive()
+                webhook.last_error = delivery.error_message
+            delivery.completed_at = utcnow_naive()
+            self.db.commit()
+            last = delivery
+            if delivery.is_successful:
+                break
+        if last is None:
+            return None
+        self.db.refresh(last)
+        return self._record_from_delivery(last)
+
     def get_delivery_history(
         self,
         webhook_id: UUID,
@@ -414,7 +463,9 @@ def create_webhook(
         retry_delay_seconds=retry_delay_seconds,
         headers=headers
     )
-    return record.to_dict()
+    data = record.to_dict()
+    data["secret"] = getattr(record, "secret_once", None)
+    return data
 
 
 def get_webhooks(db: Session, user_id: UUID, event_type: Optional[str] = None) -> List[Dict]:

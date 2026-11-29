@@ -11,6 +11,7 @@ from ..core.time import utcnow_naive
 from ..config import settings
 from .sentiment_llm import analyze_sentiment_with_llm
 from .sentiment_enhanced import analyze_sentiment_enhanced
+from .sentiment_multilingual import multilingual_score
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +85,27 @@ class SentimentService:
     def __init__(self, db: Optional[Session] = None):
         self.db = db
     
+    @staticmethod
+    def _crisis_result(text: str) -> Optional[Dict]:
+        """Self-harm language is always maximally negative, whatever the lexicon says."""
+        from .safety.crisis import detect_crisis
+
+        if detect_crisis(text):
+            return {
+                "sentiment": "negative",
+                "score": -1.0,
+                "text": text,
+                "source": "crisis_rule",
+                "crisis": True,
+                "emotions": ["distress"],
+            }
+        return None
+
     def _analyze_lexicon(self, text: str) -> Dict:
         """Deterministic lexicon + negation rules (-1..1 score)."""
+        crisis = self._crisis_result(text)
+        if crisis:
+            return crisis
         text_lower = text.lower().strip()
         tokens = re.findall(r"[a-z']+", text_lower)
         score = 0.0
@@ -121,6 +141,9 @@ class SentimentService:
         exclamations = text.count("!")
         if exclamations > 0:
             score *= min(1.0 + (0.06 * exclamations), 1.2)
+        # Hinglish / French / extra English HR phrases the word lists do not know.
+        ml_score, _ml_hits = multilingual_score(text)
+        score += ml_score
         score = max(-1.0, min(1.0, score))
         label = _label_from_neg_one_to_one(score)
 
@@ -152,13 +175,25 @@ class SentimentService:
                 "source": "lexicon",
             }
 
-        # Use enhanced sentiment analyzer when configured
+        crisis = self._crisis_result(text)
+        if crisis:
+            return crisis
+
+        # Base analysis: the enhanced analyzer when configured, else the lexicon.
         if settings.USE_ENHANCED_SENTIMENT:
             enhanced_result = analyze_sentiment_enhanced(text, conversation_id)
-            # Convert enhanced score (-1 to 1) and format to match existing interface
-            return {
-                "sentiment": enhanced_result["sentiment"],
-                "score": enhanced_result["score"],
+            base_score = float(enhanced_result["score"])
+            ml_score, _ml_hits = multilingual_score(text)
+            if ml_score:
+                base_score = max(-1.0, min(1.0, base_score + ml_score))
+            base_label = (
+                _label_from_neg_one_to_one(base_score)
+                if ml_score
+                else enhanced_result["sentiment"]
+            )
+            base = {
+                "sentiment": base_label,
+                "score": round(base_score, 3),
                 "text": text,
                 "source": "enhanced",
                 "confidence": enhanced_result.get("confidence"),
@@ -166,35 +201,35 @@ class SentimentService:
                 "emotions": enhanced_result.get("emotions"),
                 "sarcasm": enhanced_result.get("sarcasm"),
             }
+        else:
+            base = self._analyze_lexicon(text)
 
+        # Hybrid LLM blend. analyze_sentiment_with_llm() returns None unless a real
+        # model is configured (ai_client.is_live()), so this is a no-op in mock mode
+        # and reachable as soon as a key is supplied.
         if settings.SENTIMENT_HYBRID_ENABLED:
             llm_result = analyze_sentiment_with_llm(text)
             if llm_result:
-                lex = self._analyze_lexicon(text)
                 llm_score = float(llm_result["score"])
                 llm_label = str(llm_result["sentiment"])
-                lex_score = float(lex["score"])
-                gap = abs(llm_score - lex_score)
+                base_score = float(base["score"])
+                gap = abs(llm_score - base_score)
                 gap_thr = max(0.05, float(settings.SENTIMENT_BLEND_SCORE_GAP_THRESHOLD))
-                disagree = (llm_label != lex["sentiment"]) or (gap >= gap_thr)
+                disagree = (llm_label != base["sentiment"]) or (gap >= gap_thr)
 
                 if settings.SENTIMENT_BLEND_ON_DISAGREEMENT and disagree:
                     w = max(0.0, min(1.0, float(settings.SENTIMENT_BLEND_LLM_WEIGHT)))
-                    blended = w * llm_score + (1.0 - w) * lex_score
+                    blended = w * llm_score + (1.0 - w) * base_score
                     blended = max(-1.0, min(1.0, round(blended, 3)))
-                    label = _label_from_neg_one_to_one(blended)
                     out = {
-                        "sentiment": label,
+                        "sentiment": _label_from_neg_one_to_one(blended),
                         "score": blended,
                         "text": text,
                         "source": "hybrid",
                     }
                     logger.info(
-                        "Sentiment analysis (hybrid llm+lexicon): %s (%s) disagree=%s gap=%.2f",
-                        out["sentiment"],
-                        out["score"],
-                        llm_label != lex["sentiment"],
-                        gap,
+                        "Sentiment analysis (hybrid llm+%s): %s (%s) gap=%.2f",
+                        base["source"], out["sentiment"], out["score"], gap,
                     )
                     return out
 
@@ -204,12 +239,11 @@ class SentimentService:
                     "text": text,
                     "source": "llm",
                 }
-                logger.info(
-                    "Sentiment analysis (llm): %s (%s)",
-                    out["sentiment"],
-                    out["score"],
-                )
+                logger.info("Sentiment analysis (llm): %s (%s)", out["sentiment"], out["score"])
                 return out
+
+        if base["source"] == "enhanced":
+            return base
 
         lex = self._analyze_lexicon(text)
         logger.info(

@@ -11,28 +11,28 @@ NOISE_INPUTS = {
 }
 
 PREFERENCE_PATTERNS = (
-    r"\\bi prefer\\b",
-    r"\\bi like\\b",
-    r"\\bmy preference\\b",
-    r"\\busually\\b",
-    r"\\balways\\b",
+    r"\bi prefer\b",
+    r"\bi like\b",
+    r"\bmy preference\b",
+    r"\busually\b",
+    r"\balways\b",
 )
 
 RECURRING_ACTION_PATTERNS = (
-    r"\\bevery day\\b",
-    r"\\bevery week\\b",
-    r"\\bweekly\\b",
-    r"\\bmonthly\\b",
-    r"\\bremind me\\b",
+    r"\bevery day\b",
+    r"\bevery week\b",
+    r"\bweekly\b",
+    r"\bmonthly\b",
+    r"\bremind me\b",
 )
 
 IMPORTANT_SIGNAL_PATTERNS = (
-    r"\\boverwhelmed\\b",
-    r"\\bburnout\\b",
-    r"\\bstress(ed)?\\b",
-    r"\\bunsafe\\b",
-    r"\\bharass(ed|ment)?\\b",
-    r"\\bunfair\\b",
+    r"\boverwhelmed\b",
+    r"\bburnout\b",
+    r"\bstress(ed)?\b",
+    r"\bunsafe\b",
+    r"\bharass(ed|ment)?\b",
+    r"\bunfair\b",
 )
 
 

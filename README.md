@@ -110,6 +110,39 @@ For HR: [what the numbers mean](docs/HR_METRICS.md) and
 | RAG | pypdf + python-docx ingestion, rank-bm25, cosine similarity, Redis-cached chunk embeddings |
 | Frontend | Vite 5, React 18, TypeScript, Tailwind, shadcn/ui, Recharts, Framer Motion |
 
+## Quick start (no cloud services needed)
+
+Runs entirely on SQLite with a stub AI model — good for demos and development.
+
+```powershell
+# 1. Backend
+cd backend
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+
+# 2. Minimal .env in the repo root
+#    DATABASE_URL=sqlite:///./local.db
+#    SECRET_KEY=<any long random string>
+#    AI_USE_MOCK=true
+#    ENABLE_DEMO_LOGIN=true        # local only
+
+# 3. Seed demo users and start the API
+.venv\Scripts\python -m scripts.seed_dummy_users
+.venv\Scripts\python -m uvicorn app.main:app --port 8000
+
+# 4. Frontend (new terminal)
+cd frontend; npm install; npm run dev -- --port 8080
+```
+
+Sign in at http://localhost:8080/login with `hr1@mark.ai` / `emp1@mark.ai` (password `password123`; dev builds show one-click buttons).
+Upload `docs/sample_policies/*.md` on the Knowledge Base page (as HR) to try grounded policy answers.
+
+**Real AI:** set `AI_USE_MOCK=false` and either `OPENAI_API_KEY` (+ optional `OPENAI_MODEL`, `OPENAI_BASE_URL`) or the `AZURE_OPENAI_*` settings. See `.env.example`.
+
+### MARK advisors
+
+Every chat reply is routed to a domain advisor (policy, leave, attendance, payroll, career, wellbeing, IT helpdesk, general) and returns an `advisor` + `persona` (assistant / advisor / friend) that the chat UI shows under the message. Policy answers are grounded in uploaded documents and say so when nothing matches. Messages that signal self-harm bypass normal routing and receive fixed crisis-support text, and HR is alerted (`CRISIS_NOTIFY_HR`).
+
 ## Local setup
 
 1. Copy `.env.example` to `.env` and fill in the required service credentials.

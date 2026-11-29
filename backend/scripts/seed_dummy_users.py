@@ -79,6 +79,9 @@ def _upsert_user(db, email: str, name: str, employee_id: str, role: UserRole, de
 
 
 def seed() -> None:
+    from scripts._safety import refuse_remote_db
+
+    refuse_remote_db("seed demo users")
     ensure_tables()
     db = SessionLocal()
     try:
@@ -91,6 +94,9 @@ def seed() -> None:
             print(f"OK: {user.email} ({user.role.value})")
 
         db.commit()
+        from scripts.seed_demo_data import seed_demo_data
+
+        seed_demo_data(db)
         print("\nDone. Sign in via POST /api/v1/auth/login:")
         print(f"  HR:        hr1@mark.ai   / {DEFAULT_PASSWORD}")
         print(f"  Employee:  emp1@mark.ai  / {DEFAULT_PASSWORD}")
