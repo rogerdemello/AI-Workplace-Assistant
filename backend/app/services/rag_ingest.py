@@ -5,7 +5,8 @@ from typing import List, Optional
 from uuid import UUID, uuid4
 from sqlalchemy.orm import Session
 
-from ..models.document import Document, DocumentChunk
+from ..models.document import Document, DocumentChunk, DocumentChunkEmbedding
+from .rag_retrieve import invalidate_rag_cache, EMBED_MAX_CHARS
 from ..ai_client import get_ai_client
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,9 @@ class RAGIngestService:
             text = self._extract_pdf(file_path)
         elif file_path.lower().endswith('.docx'):
             text = self._extract_docx(file_path)
+        elif file_path.lower().endswith(('.txt', '.md')):
+            with open(file_path, 'r', encoding='utf-8', errors='replace') as fh:
+                text = fh.read()
         else:
             raise ValueError(f"Unsupported file type: {file_path}")
         
@@ -52,15 +56,17 @@ class RAGIngestService:
         
         # Chunk and embed
         chunks = self._chunk_text(text)
+        embed_failures = 0
         for idx, chunk_text in enumerate(chunks):
-            # Generate embedding for chunk
-            try:
-                embedding = self.ai_client.embeddings(chunk_text)
-                logger.info(f"Generated embedding for chunk {idx}, vector dimension: {len(embedding)}")
-            except Exception as e:
-                logger.warning(f"Failed to generate embedding for chunk {idx}: {e}")
-                # Still store chunk even if embedding fails
-            
+            vector = None
+            if embed_failures < 2:  # stop hammering a dead endpoint
+                try:
+                    vector = self.ai_client.embeddings(chunk_text[:EMBED_MAX_CHARS])
+                except Exception as e:
+                    embed_failures += 1
+                    logger.warning(f"Failed to generate embedding for chunk {idx}: {e}")
+                    # Still store the chunk; retrieval backfills or uses keywords.
+
             chunk = DocumentChunk(
                 document_id=document.id,
                 chunk_index=idx,
@@ -69,9 +75,18 @@ class RAGIngestService:
                 embedding_provider_id=uuid4()  # Would come from integration_providers in production
             )
             self.db.add(chunk)
-        
+            if vector:
+                self.db.flush()
+                self.db.add(DocumentChunkEmbedding(
+                    chunk_id=chunk.id,
+                    model=getattr(self.ai_client, "deployment", None),
+                    dimensions=len(vector),
+                    vector=list(vector),
+                ))
+
         self.db.commit()
         self.db.refresh(document)
+        invalidate_rag_cache()
         return document
     
     def _extract_pdf(self, file_path: str) -> str:

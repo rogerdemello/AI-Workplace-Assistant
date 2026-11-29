@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { AppLayout } from "@/components/layout/AppLayout";
-import { Users, MapPin, Clock, CheckCircle2 } from "lucide-react";
+import { Users, MapPin, Clock, CheckCircle2, Settings2 } from "lucide-react";
+import { useAuth } from "@/contexts/AuthContext";
+import { RoomsAdminDialog } from "@/components/rooms/RoomsAdminDialog";
 import { toast } from "sonner";
 import {
   bookRoom,
@@ -11,8 +13,10 @@ import {
   type AvailabilityResponse,
   type Room,
   type RoomBooking,
+  upcomingBookings,
 } from "@/lib/api/rooms";
 import { cn } from "@/lib/utils";
+import { parseServerDate } from "@/lib/utils";
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
@@ -27,19 +31,24 @@ export default function Rooms() {
   const [bookings, setBookings] = useState<RoomBooking[]>([]);
   const [title, setTitle] = useState("");
   const [pickedSlot, setPickedSlot] = useState<{ start: string; end: string } | null>(null);
+  const { session } = useAuth();
+  const isHr = session?.role === "hr" || session?.role === "admin";
+  const [managing, setManaging] = useState(false);
   const [busy, setBusy] = useState<"idle" | "booking" | "cancelling">("idle");
 
   const refreshBookings = () => {
     void getMyBookings().then(setBookings);
   };
 
-  useEffect(() => {
+  const loadRooms = () => {
     void listRooms().then((rows) => {
       setRooms(rows);
-      if (rows.length > 0 && selectedRoomId === null) {
-        setSelectedRoomId(rows[0].id);
-      }
+      setSelectedRoomId((cur) => (cur && rows.some((r) => r.id === cur) ? cur : rows[0]?.id ?? null));
     });
+  };
+
+  useEffect(() => {
+    loadRooms();
     refreshBookings();
   }, []);
 
@@ -107,7 +116,17 @@ export default function Rooms() {
   };
 
   return (
-    <AppLayout title="Rooms" subtitle="Book a meeting room from the office floor plan">
+    <AppLayout
+      title="Rooms"
+      subtitle="Book a meeting room from the office floor plan"
+      topbarAction={
+        isHr ? (
+          <button onClick={() => setManaging(true)} className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-ink text-primary-foreground text-sm">
+            <Settings2 className="size-4" /> Manage rooms
+          </button>
+        ) : undefined
+      }
+    >
       <div className="px-6 lg:px-10 py-8 max-w-6xl space-y-8">
         <div className="grid lg:grid-cols-[280px_1fr] gap-6">
           <div>
@@ -117,7 +136,14 @@ export default function Rooms() {
             <ul className="space-y-2">
               {rooms.length === 0 && (
                 <li className="text-sm text-muted-foreground">
-                  No rooms configured yet. Ask an admin to add some.
+                  {isHr ? (
+                    <>
+                      No rooms yet.{" "}
+                      <button type="button" className="text-accent hover:underline" onClick={() => setManaging(true)}>Add your first room</button>.
+                    </>
+                  ) : (
+                    "No rooms are available yet. HR will add them soon."
+                  )}
                 </li>
               )}
               {rooms.map((room) => (
@@ -226,16 +252,16 @@ export default function Rooms() {
               <div className="text-xs uppercase tracking-[0.18em] text-muted-foreground mb-3">
                 My bookings
               </div>
-              {bookings.length === 0 ? (
+              {upcomingBookings(bookings).length === 0 ? (
                 <div className="text-sm text-muted-foreground py-4">
                   You have no upcoming room bookings.
                 </div>
               ) : (
                 <ul className="divide-y divide-border">
-                  {bookings.map((b) => {
+                  {upcomingBookings(bookings).map((b) => {
                     const room = rooms.find((r) => r.id === b.room_id);
-                    const start = new Date(b.start_time);
-                    const end = new Date(b.end_time);
+                    const start = parseServerDate(b.start_time);
+                    const end = parseServerDate(b.end_time);
                     return (
                       <li key={b.id} className="py-3 flex items-center justify-between gap-3">
                         <div className="min-w-0">
@@ -261,6 +287,7 @@ export default function Rooms() {
           </div>
         </div>
       </div>
+      <RoomsAdminDialog open={managing} onClose={() => setManaging(false)} onChanged={loadRooms} />
     </AppLayout>
   );
 }

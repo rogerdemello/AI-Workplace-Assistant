@@ -1,14 +1,18 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.exc import IntegrityError
+import hashlib
+import hmac
 from typing import List, Optional, Dict, Any
 from uuid import UUID
 
 from ...database import get_db
 from ...auth import get_current_user
 from ...models.user import User, UserRole, UserStatus
-from ...models.survey import Survey, SurveyResponse
+from ...config import settings
+from ...models.survey import Survey, SurveyResponse, SurveyParticipation
 
 router = APIRouter(prefix="/surveys", tags=["surveys"])
 
@@ -21,20 +25,44 @@ class SurveyQuestion(BaseModel):
     required: bool = True
 
 
+def _check_questions(questions):
+    if questions is None:
+        return questions
+    if not questions or len(questions) > 100:
+        raise ValueError("A survey needs between 1 and 100 questions")
+    seen = set()
+    for q in questions:
+        qid = q.get("id")
+        if not isinstance(qid, str) or not qid.strip() or len(qid) > 64:
+            raise ValueError("Every question needs a short string 'id'")
+        if qid in seen:
+            raise ValueError(f"Duplicate question id: {qid}")
+        seen.add(qid)
+        if not isinstance(q.get("question"), str) or not q["question"].strip():
+            raise ValueError(f"Question {qid} needs 'question' text")
+    return questions
+
+
 class SurveyCreate(BaseModel):
-    title: str
-    description: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
     questions: List[Dict[str, Any]]
     allow_anonymous: bool = False
-    survey_type: Optional[str] = None
+    survey_type: Optional[str] = Field(default=None, max_length=32)
+    # False saves the survey as a draft (inactive, no responses); PATCH is_active=true publishes it.
+    is_active: bool = True
+
+    _v_questions = field_validator("questions")(lambda cls, v: _check_questions(v))
 
 
 class SurveyUpdate(BaseModel):
-    title: Optional[str] = None
-    description: Optional[str] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
     questions: Optional[List[Dict[str, Any]]] = None
     is_active: Optional[bool] = None
     allow_anonymous: Optional[bool] = None
+
+    _v_questions = field_validator("questions")(lambda cls, v: _check_questions(v))
 
 
 class SurveyResponseModel(BaseModel):
@@ -92,7 +120,7 @@ def create_survey(
         questions=survey.questions,
         allow_anonymous=survey.allow_anonymous,
         survey_type=survey.survey_type,
-        is_active=True,
+        is_active=survey.is_active,
         created_by=current_user.id
     )
     
@@ -144,6 +172,8 @@ class SurveyHrSummaryItem(BaseModel):
     sentiment: str
     status: str
     closed_at: Optional[str] = None
+    allow_anonymous: bool = False
+    question_count: int = 0
 
 
 @router.get("/hr-summary", response_model=List[SurveyHrSummaryItem])
@@ -160,28 +190,19 @@ def hr_survey_summary(
 
     invited = (
         db.query(func.count(User.id))
-        .filter(User.role == UserRole.employee, User.status == UserStatus.active)
+        .filter(User.role.in_([UserRole.employee, UserRole.manager]), User.status == UserStatus.active)
         .scalar()
         or 0
     )
-    invited = max(int(invited), 1)
 
     surveys = db.query(Survey).order_by(Survey.created_at.desc()).all()
     out: List[SurveyHrSummaryItem] = []
     for s in surveys:
-        rc = (
-            db.query(func.count(SurveyResponse.id)).filter(SurveyResponse.survey_id == s.id).scalar() or 0
-        )
-        pct = int(round((rc / invited) * 100)) if invited else 0
-        if pct >= 70:
-            sentiment = "positive"
-        elif pct >= 40:
-            sentiment = "neutral"
-        elif pct > 0:
-            sentiment = "watch"
-        else:
-            sentiment = "at_risk"
-        st = "live" if s.is_active else "closed"
+        rows = db.query(SurveyResponse.responses).filter(SurveyResponse.survey_id == s.id).all()
+        rc = len(rows)
+        sentiment = _survey_sentiment(s.questions or [], [r[0] or {} for r in rows])
+        # An inactive survey nobody answered is a draft (never published, or closed before any response).
+        st = "live" if s.is_active else ("closed" if rc else "draft")
         out.append(
             SurveyHrSummaryItem(
                 id=str(s.id),
@@ -191,10 +212,240 @@ def hr_survey_summary(
                 invited=int(invited),
                 sentiment=sentiment,
                 status=st,
-                closed_at=None if s.is_active else (s.created_at.isoformat() if s.created_at else None),
+                closed_at=None if (s.is_active or st == "draft") else (s.created_at.isoformat() if s.created_at else None),
+                allow_anonymous=bool(s.allow_anonymous),
+                question_count=len(s.questions or []),
             )
         )
     return out
+
+
+def _survey_sentiment(questions: List[Dict[str, Any]], answers: List[Dict[str, Any]]) -> str:
+    """Sentiment from what people actually answered (rating questions), not from turnout.
+
+    Returns "no_data" when there are no numeric answers to base a label on.
+    """
+    by_id = {q.get("id"): q for q in questions if isinstance(q, dict)}
+    scores: List[float] = []
+    for ans in answers:
+        for qid, value in ans.items():
+            q = by_id.get(qid)
+            if not q or q.get("type") not in ("rating", "scale", "nps"):
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            top = q.get("max")
+            if not isinstance(top, (int, float)) or top <= 0:
+                top = 10 if (value > 5 or "0\u201310" in str(q.get("question", "")) or "0-10" in str(q.get("question", ""))) else 5
+            scores.append(max(0.0, min(1.0, float(value) / float(top))))
+    if not scores:
+        return "no_data"
+    avg = sum(scores) / len(scores)
+    if avg >= 0.75:
+        return "positive"
+    if avg >= 0.55:
+        return "neutral"
+    if avg >= 0.35:
+        return "watch"
+    return "at_risk"
+
+
+def _participant_hash(survey_id: UUID, user_id: UUID) -> str:
+    return hmac.new(
+        settings.SECRET_KEY.encode("utf-8"), f"survey:{survey_id}:{user_id}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def _validate_answers(questions: List[Dict[str, Any]], answers: Dict[str, Any]) -> None:
+    by_id = {q.get("id"): q for q in questions if isinstance(q, dict)}
+    if not answers:
+        raise HTTPException(status_code=422, detail="No answers supplied")
+    unknown = [k for k in answers if k not in by_id]
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown question id(s): {', '.join(map(str, unknown[:5]))}")
+    for qid, q in by_id.items():
+        value = answers.get(qid)
+        if q.get("required") is True and (value is None or value == "" or value == []):
+            raise HTTPException(status_code=422, detail=f"Answer required for question '{qid}'")
+        if value is None:
+            continue
+        qtype = q.get("type")
+        if qtype in ("rating", "scale", "nps"):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise HTTPException(status_code=422, detail=f"Question '{qid}' needs a numeric answer")
+            top = q.get("max") if isinstance(q.get("max"), (int, float)) else 10
+            bottom = q.get("min") if isinstance(q.get("min"), (int, float)) else 0
+            if value < bottom or value > top:
+                raise HTTPException(status_code=422, detail=f"Question '{qid}' is out of range")
+        elif qtype in ("choice", "single_choice") and q.get("options"):
+            if value not in q["options"]:
+                raise HTTPException(status_code=422, detail=f"Question '{qid}' has an invalid option")
+        elif qtype == "multiple_choice" and q.get("options"):
+            if not isinstance(value, list) or any(v not in q["options"] for v in value):
+                raise HTTPException(status_code=422, detail=f"Question '{qid}' has an invalid option")
+        elif isinstance(value, str) and len(value) > 4000:
+            raise HTTPException(status_code=422, detail=f"Answer to '{qid}' is too long")
+
+
+MIN_GROUP_SIZE = 5  # results for fewer responses are suppressed so nobody can be singled out
+_NUMERIC_TYPES = ("rating", "scale", "nps")
+_CHOICE_TYPES = ("choice", "single_choice", "multiple_choice")
+
+
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _q_bounds(q: Dict[str, Any]) -> tuple:
+    top = q.get("max") if _is_num(q.get("max")) else 10
+    bottom = q.get("min") if _is_num(q.get("min")) else 0
+    return int(bottom), int(top)
+
+
+def _question_results(q: Dict[str, Any], answers: List[Any]) -> Dict[str, Any]:
+    qtype = q.get("type")
+    out: Dict[str, Any] = {
+        "id": q.get("id"),
+        "question": q.get("question"),
+        "type": qtype,
+        "answered": len(answers),
+    }
+    if qtype in _NUMERIC_TYPES:
+        nums = [float(a) for a in answers if _is_num(a)]
+        bottom, top = _q_bounds(q)
+        out["min"], out["max"] = bottom, top
+        out["distribution"] = [
+            {"value": v, "count": sum(1 for n in nums if round(n) == v)} for v in range(bottom, top + 1)
+        ]
+        out["average"] = round(sum(nums) / len(nums), 2) if nums else None
+        if qtype == "nps" and nums:
+            promoters = sum(1 for n in nums if n >= 9)
+            detractors = sum(1 for n in nums if n <= 6)
+            out["enps"] = {
+                "score": round((promoters - detractors) * 100 / len(nums)),
+                "promoters": promoters,
+                "passives": len(nums) - promoters - detractors,
+                "detractors": detractors,
+            }
+    elif qtype in _CHOICE_TYPES:
+        counts: Dict[str, int] = {opt: 0 for opt in (q.get("options") or [])}
+        for a in answers:
+            for choice in (a if isinstance(a, list) else [a]):
+                if isinstance(choice, str):
+                    counts[choice] = counts.get(choice, 0) + 1
+        out["options"] = [{"option": k, "count": v} for k, v in counts.items()]
+    else:
+        # Free text: only the strings, alphabetical (no ordering that leaks submission time), never ids.
+        out["texts"] = sorted(
+            (a.strip() for a in answers if isinstance(a, str) and a.strip()), key=lambda t: t.lower()
+        )
+    return out
+
+
+@router.get("/mine")
+def my_surveys(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Active surveys for the signed-in person, with whether they already answered (no aggregate stats)."""
+    surveys = db.query(Survey).filter(Survey.is_active == True).order_by(Survey.created_at.desc()).all()  # noqa: E712
+    out = []
+    for s in surveys:
+        answered = (
+            db.query(SurveyParticipation.id)
+            .filter(
+                SurveyParticipation.survey_id == s.id,
+                SurveyParticipation.participant_hash == _participant_hash(s.id, current_user.id),
+            )
+            .first()
+            is not None
+        )
+        out.append(
+            {
+                "id": str(s.id),
+                "title": s.title,
+                "description": s.description,
+                "allow_anonymous": bool(s.allow_anonymous),
+                "question_count": len(s.questions or []),
+                "answered": answered,
+                "created_at": s.created_at.isoformat() if s.created_at else None,
+            }
+        )
+    return out
+
+
+@router.get("/{survey_id}/results")
+def survey_results(
+    survey_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Aggregated results (HR/admin). Never exposes respondent ids; fewer than 5 responses are suppressed."""
+    if current_user.role not in [UserRole.admin, UserRole.hr]:
+        raise HTTPException(status_code=403, detail="Only admins and HR can view survey results")
+    survey = db.query(Survey).filter(Survey.id == survey_id).first()
+    if not survey:
+        raise HTTPException(status_code=404, detail="Survey not found")
+
+    rows = (
+        db.query(SurveyResponse.responses, SurveyResponse.created_at)
+        .filter(SurveyResponse.survey_id == survey_id)
+        .all()
+    )
+    n = len(rows)
+    invited = (
+        db.query(func.count(User.id))
+        .filter(User.role.in_([UserRole.employee, UserRole.manager]), User.status == UserStatus.active)
+        .scalar()
+        or 0
+    )
+    result: Dict[str, Any] = {
+        "survey_id": str(survey.id),
+        "title": survey.title,
+        "is_active": bool(survey.is_active),
+        "anonymous": bool(survey.allow_anonymous),
+        "response_count": n,
+        "invited": int(invited),
+        "response_rate": min(100, round(n * 100 / invited)) if invited else 0,
+        "min_group_size": MIN_GROUP_SIZE,
+        "suppressed": n < MIN_GROUP_SIZE,
+        "questions": [],
+        "trend": [],
+    }
+    questions = [q for q in (survey.questions or []) if isinstance(q, dict)]
+    if n < MIN_GROUP_SIZE:
+        result["questions"] = [
+            {"id": q.get("id"), "question": q.get("question"), "type": q.get("type"), "suppressed": True}
+            for q in questions
+        ]
+        return result
+
+    answer_sets = [(r[0] or {}) for r in rows]
+    for q in questions:
+        values = [a.get(q.get("id")) for a in answer_sets if a.get(q.get("id")) not in (None, "", [])]
+        result["questions"].append(_question_results(q, values))
+    result["sentiment"] = _survey_sentiment(questions, answer_sets)
+
+    # Trend: cumulative responses and running average score (0-100), averages only once >= 5 responses are in.
+    numeric = {q.get("id"): _q_bounds(q) for q in questions if q.get("type") in _NUMERIC_TYPES}
+    ordered = sorted(rows, key=lambda r: r[1] or 0)
+    by_day: Dict[str, Dict[str, Any]] = {}
+    cum, total_score, scored = 0, 0.0, 0
+    for answers, created in ordered:
+        cum += 1
+        for qid, (lo, hi) in numeric.items():
+            v = (answers or {}).get(qid)
+            if _is_num(v) and hi > lo:
+                total_score += (float(v) - lo) / (hi - lo)
+                scored += 1
+        day = created.date().isoformat() if created else "unknown"
+        by_day[day] = {
+            "date": day,
+            "cumulative_responses": cum,
+            "average_score": round(total_score * 100 / scored) if (scored and cum >= MIN_GROUP_SIZE) else None,
+        }
+    result["trend"] = list(by_day.values())
+    return result
 
 
 @router.get("/{survey_id}", response_model=SurveyResponseModel)
@@ -273,50 +524,39 @@ def delete_survey(
 def respond_survey(
     survey_id: UUID,
     response: SurveyRespond,
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Submit a survey response."""
+    """Submit a survey response (one per person per survey)."""
     survey = db.query(Survey).filter(Survey.id == survey_id).first()
     if not survey:
         raise HTTPException(status_code=404, detail="Survey not found")
-    
+
     if not survey.is_active:
         raise HTTPException(status_code=400, detail="Survey is no longer active")
-    
-    # Determine user_id and anonymous status
-    user_id = None
-    is_anonymous = response.anonymous
-    
-    if survey.allow_anonymous and is_anonymous:
-        # Anonymous response allowed and requested
-        user_id = None
-    elif current_user:
-        # Authenticated user
-        user_id = current_user.id
-        is_anonymous = False
-    else:
-        # Not authenticated and survey doesn't allow anonymous
-        if not survey.allow_anonymous:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required for this survey"
-            )
-        # Anonymous but survey allows it
-        user_id = None
-        is_anonymous = True
-    
-    # Create response
+
+    _validate_answers(survey.questions or [], response.responses)
+
+    is_anonymous = bool(survey.allow_anonymous and response.anonymous)
+    user_id = None if is_anonymous else current_user.id
+
+    # Claim the participation slot first; the unique key makes this race-safe.
+    db.add(SurveyParticipation(survey_id=survey_id, participant_hash=_participant_hash(survey_id, current_user.id)))
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="You have already responded to this survey")
+
     survey_response = SurveyResponse(
         survey_id=survey_id,
         user_id=user_id,
         responses=response.responses
     )
-    
     db.add(survey_response)
     db.commit()
     db.refresh(survey_response)
-    
+
     return {
         "id": survey_response.id,
         "status": "submitted",

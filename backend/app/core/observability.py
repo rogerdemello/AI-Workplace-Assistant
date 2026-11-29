@@ -13,6 +13,7 @@ Env vars:
 
 from __future__ import annotations
 
+from ..config import live_setting
 import logging
 import os
 
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 def init_sentry() -> bool:
     """Initialize Sentry if configured. Returns True when Sentry is active."""
-    dsn = os.getenv("SENTRY_DSN", "").strip()
+    dsn = live_setting("SENTRY_DSN").strip()
     if not dsn:
         return False
 
@@ -34,15 +35,15 @@ def init_sentry() -> bool:
         return False
 
     try:
-        sample_rate = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1"))
+        sample_rate = float(live_setting("SENTRY_TRACES_SAMPLE_RATE"))
     except ValueError:
         sample_rate = 0.1
 
     try:
         sentry_sdk.init(
             dsn=dsn,
-            environment=os.getenv("SENTRY_ENVIRONMENT", "development"),
-            release=os.getenv("SENTRY_RELEASE") or None,
+            environment=live_setting("SENTRY_ENVIRONMENT"),
+            release=live_setting("SENTRY_RELEASE") or None,
             traces_sample_rate=sample_rate,
             send_default_pii=False,
             integrations=[FastApiIntegration(), SqlalchemyIntegration()],
@@ -51,5 +52,5 @@ def init_sentry() -> bool:
         logger.exception("Sentry initialization failed (non-fatal)")
         return False
 
-    logger.info("Sentry initialized (environment=%s)", os.getenv("SENTRY_ENVIRONMENT", "development"))
+    logger.info("Sentry initialized (environment=%s)", live_setting("SENTRY_ENVIRONMENT"))
     return True

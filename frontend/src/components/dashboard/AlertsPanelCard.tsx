@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Bell, ShieldAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { getJson } from "@/lib/api/client";
+import { parseServerDate } from "@/lib/utils";
 
 interface AlertRow {
   id: string;
@@ -36,12 +37,14 @@ function normaliseSeverity(s: string): SeverityKey {
 export function AlertsPanelCard({ limit = 30 }: { limit?: number }) {
   const [rows, setRows] = useState<AlertRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     getJson<AlertRow[]>(`/api/v1/alerts?limit=${limit}`).then((data) => {
       if (cancelled) return;
+      setFailed(data === null);
       setRows(Array.isArray(data) ? data : []);
       setLoading(false);
     });
@@ -73,6 +76,10 @@ export function AlertsPanelCard({ limit = 30 }: { limit?: number }) {
 
       {loading ? (
         <div className="py-8 text-center text-sm text-muted-foreground">Loading…</div>
+      ) : failed ? (
+        <div className="py-8 text-center text-sm text-muted-foreground" role="alert">
+          Couldn't load alerts. Try refreshing the page.
+        </div>
       ) : totalOpen === 0 ? (
         <div className="py-8 text-center text-sm text-muted-foreground">
           No active alerts. Good news.
@@ -108,7 +115,7 @@ export function AlertsPanelCard({ limit = 30 }: { limit?: number }) {
                         <div className="text-[11px] text-muted-foreground mt-0.5">{a.alert_type}</div>
                       )}
                       <div className="text-[11px] text-muted-foreground mt-1">
-                        {new Date(a.created_at).toLocaleString()}
+                        {parseServerDate(a.created_at).toLocaleString()}
                       </div>
                     </li>
                   ))}

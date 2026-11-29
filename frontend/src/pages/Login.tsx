@@ -9,12 +9,16 @@ interface SsoProvider {
   name: string;
 }
 
+// Demo affordances (prefilled seed credentials, one-click demo buttons) exist only in dev
+// builds or when VITE_DEMO_MODE=true — never in a production bundle.
+const DEMO_MODE = Boolean(import.meta.env.DEV) || import.meta.env.VITE_DEMO_MODE === "true";
+
 export default function Login() {
   const nav = useNavigate();
   const location = useLocation();
   const { loginWithEmail, loginWithToken } = useAuth();
-  const [email, setEmail] = useState("emp1@mark.ai");
-  const [password, setPassword] = useState("password123");
+  const [email, setEmail] = useState(DEMO_MODE ? "emp1@mark.ai" : "");
+  const [password, setPassword] = useState(DEMO_MODE ? "password123" : "");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [ssoProviders, setSsoProviders] = useState<SsoProvider[]>([]);
@@ -62,7 +66,7 @@ export default function Login() {
     try {
       const session = await loginWithEmail(email, password);
       if (!session) {
-        setLoginError("Invalid email or password. Seed users: emp1@mark.ai and hr1@mark.ai (password123).");
+        setLoginError(DEMO_MODE ? "Invalid email or password. Demo users: emp1@mark.ai and hr1@mark.ai." : "Invalid email or password.");
         return;
       }
 
@@ -85,10 +89,10 @@ export default function Login() {
             <span className="font-medium">MARK</span>
           </Link>
           <div className="max-w-md">
-            <h2 className="font-display text-4xl leading-tight mb-4">"I told MARK I was burning out. By 5 PM, my manager had cleared my week."</h2>
-            <div className="text-sm text-primary-foreground/60">— Engineer, Series B startup</div>
+            <h2 className="font-display text-4xl leading-tight mb-4">HR that notices how your people are doing — before it turns into attrition.</h2>
+            <div className="text-sm text-primary-foreground/60">Conversations, sentiment, and follow-through in one place.</div>
           </div>
-          <div className="text-xs text-primary-foreground/40">SOC2 · GDPR · ISO 27001</div>
+          <div className="text-xs text-primary-foreground/40">Role-based access · Audit logging · Configurable data retention</div>
         </div>
       </div>
 
@@ -128,9 +132,13 @@ export default function Login() {
               {busy ? "Signing in…" : "Continue"} <ArrowRight className="size-4" />
             </button>
             {loginError ? <p className="text-xs text-danger">{loginError}</p> : null}
-            <p className="text-xs text-muted-foreground">Seed users: emp1@mark.ai, hr1@mark.ai — run backend `python -m scripts.seed_dummy_users`.</p>
+            {DEMO_MODE ? (
+              <p className="text-xs text-muted-foreground">Dev mode — demo users: emp1@mark.ai, hr1@mark.ai (run `python -m scripts.seed_dummy_users`).</p>
+            ) : null}
           </form>
 
+          {DEMO_MODE ? (
+            <>
           <div className="mt-6 flex items-center gap-3">
             <div className="flex-1 h-px bg-border" />
             <span className="text-[10px] uppercase tracking-wider text-muted-foreground">or</span>
@@ -171,6 +179,9 @@ export default function Login() {
               <Sparkles className="size-4 text-accent" /> HR (hr1)
             </button>
           </div>
+
+            </>
+          ) : null}
 
           {ssoProviders.length > 0 && (
             <div className="mt-3 space-y-2">

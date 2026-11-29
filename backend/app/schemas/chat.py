@@ -106,6 +106,12 @@ class ChatResponse(BaseModel):
     active_flow: Optional[str] = None
     last_intent: Optional[str] = None
     completed: bool = False
+    #: Domain advisor that handled the turn: {key, label, persona, confidence, reason}.
+    advisor: Optional[dict] = None
+    #: assistant | advisor | friend
+    persona: Optional[str] = None
+    #: ISO 639-1 code of the language the reply is written in (en, hi, es, fr, de, mr, ta)
+    language: Optional[str] = None
 
     model_config = ConfigDict(
         json_schema_extra={

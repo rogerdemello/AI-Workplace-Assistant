@@ -1,3 +1,4 @@
+from ..config import live_setting
 from enum import Enum
 from typing import Callable, Any, Optional, Dict
 import time
@@ -176,9 +177,9 @@ class CircuitBreakerDecorator:
 
 # Global circuit breaker instance for Azure AI
 azure_circuit_breaker = CircuitBreaker(
-    failure_threshold=int(os.getenv("CIRCUIT_BREAKER_FAILURES", "5")),
-    recovery_timeout=int(os.getenv("CIRCUIT_BREAKER_TIMEOUT", "60")),
-    success_threshold=int(os.getenv("CIRCUIT_BREAKER_SUCCESS", "2")),
+    failure_threshold=int(live_setting("CIRCUIT_BREAKER_FAILURES")),
+    recovery_timeout=int(live_setting("CIRCUIT_BREAKER_TIMEOUT")),
+    success_threshold=int(live_setting("CIRCUIT_BREAKER_SUCCESS")),
     name="azure_openai"
 )
 

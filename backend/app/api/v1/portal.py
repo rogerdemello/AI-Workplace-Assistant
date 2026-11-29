@@ -1,12 +1,13 @@
 """Employee / manager self-service endpoints (authenticated, not HR-only)."""
 from __future__ import annotations
 
+from ...config import live_setting
 import os
 from datetime import date
 from typing import Any, List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -18,7 +19,7 @@ from ...models.department import Department
 from ...models.survey import Survey, SurveyResponse
 from ...models.ticket import Ticket, TicketStatus
 from ...models.user import User, UserRole, UserStatus
-from ...models.leave_request import LeaveRequest, LeaveStatus as LeaveRowStatus
+from ...models.leave_request import LeaveRequest, LeaveStatus as LeaveRowStatus, LeaveType
 from ...models.hr_notification import HrNotification
 from ...models.risk_snapshot import RiskSnapshot
 from ...core.time import utcnow_naive
@@ -32,7 +33,7 @@ def _dept_labels(db: Session) -> dict[str, str]:
 
 def _leave_balance_for_user(db: Session, user_id) -> tuple[int, int, int]:
     """(annual_allowance, used_days_this_calendar_year, remaining)."""
-    annual = int(os.getenv("ANNUAL_LEAVE_DAYS", "25"))
+    annual = int(live_setting("ANNUAL_LEAVE_DAYS"))
     year_start = date(date.today().year, 1, 1)
     year_end = date(date.today().year, 12, 31)
     rows = (
@@ -40,6 +41,9 @@ def _leave_balance_for_user(db: Session, user_id) -> tuple[int, int, int]:
         .filter(
             LeaveRequest.user_id == user_id,
             LeaveRequest.status == LeaveRowStatus.approved,
+            # Only annual (paid) leave draws down the allowance; sick, WFH and
+            # unpaid days do not.
+            LeaveRequest.leave_type == LeaveType.paid,
             LeaveRequest.start_date <= year_end,
             LeaveRequest.end_date >= year_start,
         )
@@ -221,7 +225,7 @@ def _human_when(dt: Any) -> str:
 
 @router.get("/me/chats", response_model=List[ChatPreviewItem])
 def list_my_recent_chats(
-    limit: int = 8,
+    limit: int = Query(8, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -257,7 +261,7 @@ def list_my_recent_chats(
 
 @router.get("/me/timeline", response_model=List[TimelineItem])
 def list_my_timeline(
-    limit: int = 12,
+    limit: int = Query(12, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -470,7 +474,7 @@ def get_manager_summary(
 
 @router.get("/hr/recent-activity", response_model=List[ActivityItem])
 def hr_recent_activity(
-    limit: int = 12,
+    limit: int = Query(12, ge=1, le=100),
     db: Session = Depends(get_db),
     _hr: User = Depends(require_roles(["hr", "admin"])),
 ):
@@ -528,7 +532,7 @@ def hr_recent_activity(
 
 @router.get("/hr/notifications", response_model=List[HrNotificationItem])
 def hr_notifications(
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     _hr: User = Depends(require_roles(["hr", "admin"])),
 ):

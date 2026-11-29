@@ -60,20 +60,32 @@ def infer_leave_patch_from_text(message: str, current_data: Optional[Dict[str, A
     if not text:
         return out
 
-    dates = _ISO.findall(text)
-    if len(dates) >= 2:
+    from .date_parse import add_days_iso, parse_dates, parse_duration_days
+
+    dates = parse_dates(text)
+    pending = first_missing_leave_slot(cd)
+    duration = parse_duration_days(text)
+
+    if len(dates) >= 2 and pending in ("start_date", "end_date"):
         out["start_date"] = dates[0]
         out["end_date"] = dates[1]
         return out
 
-    if len(dates) == 1 and message_is_iso_date_only(text):
+    if len(dates) == 1:
         d0 = dates[0]
+        date_only = len(text.split()) <= 4
         if _slot_empty(cd.get("start_date")):
             out["start_date"] = d0
+            if duration and _slot_empty(cd.get("end_date")):
+                out["end_date"] = add_days_iso(d0, duration)
         elif _slot_empty(cd.get("end_date")):
             out["end_date"] = d0
-        else:
+        elif date_only:
             out["end_date"] = d0
         return out
+
+    # No date, but "for 3 days" while the start is already known.
+    if duration and not _slot_empty(cd.get("start_date")) and _slot_empty(cd.get("end_date")):
+        out["end_date"] = add_days_iso(str(cd["start_date"])[:10], duration)
 
     return out

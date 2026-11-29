@@ -1,14 +1,16 @@
+from ...config import live_setting
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from typing import List, Optional
+import logging
 from datetime import datetime, timedelta
 from uuid import UUID
 import secrets
 import hashlib
-import os
+from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
-from ...config import settings
+from ...config import settings, allowed_frontend_origins
 from ...database import get_db
 from ...core.time import utcnow_naive
 from ...auth import get_current_user, require_roles
@@ -16,6 +18,8 @@ from ...models.calendar_integration import CalendarIntegration
 from ...models.user import User
 from ...services.calendar import CalendarService
 from ...services.provider_sync import ProviderSyncService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
 
@@ -213,6 +217,28 @@ def verify_oauth_state(user_id: UUID, provider: str, state: str, db: Session) ->
 
 # ============== OAuth Endpoints ==============
 
+def _validate_redirect_uri(redirect_uri: str) -> None:
+    """Only redirect back to origins this deployment trusts (no open redirect)."""
+    parts = urlsplit(redirect_uri or "")
+    origin = f"{parts.scheme}://{parts.netloc}".lower()
+    if parts.scheme not in ("http", "https") or not parts.netloc or origin not in {
+        o.lower() for o in allowed_frontend_origins()
+    }:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="redirect_uri is not an allowed origin")
+
+
+def _require_oauth_configured(provider: str) -> None:
+    if provider == "google":
+        ok = bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET)
+    else:
+        ok = bool(settings.MICROSOFT_CLIENT_ID and settings.MICROSOFT_CLIENT_SECRET)
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"{provider.title()} calendar integration is not configured on this deployment",
+        )
+
+
 @router.get("/calendar/google/auth")
 async def google_oauth_redirect(
     redirect_uri: str = Query(..., description="OAuth redirect URI"),
@@ -224,6 +250,8 @@ async def google_oauth_redirect(
     
     Returns the authorization URL that the frontend should redirect to.
     """
+    _require_oauth_configured("google")
+    _validate_redirect_uri(redirect_uri)
     state = generate_state()
 
     store_oauth_state(current_user.id, "google", state, db)
@@ -248,6 +276,8 @@ async def microsoft_oauth_redirect(
     
     Returns the authorization URL that the frontend should redirect to.
     """
+    _require_oauth_configured("microsoft")
+    _validate_redirect_uri(redirect_uri)
     state = generate_state()
 
     store_oauth_state(current_user.id, "microsoft", state, db)
@@ -375,7 +405,7 @@ async def refresh_calendar_token(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to refresh token: {str(e)}"
+            detail="Failed to refresh token"
         )
 
 
@@ -455,7 +485,7 @@ async def get_calendar_availability(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to get availability: {str(e)}"
+            detail="Failed to get availability"
         )
 
 
@@ -518,7 +548,7 @@ async def create_calendar_event(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create event: {str(e)}"
+            detail="Failed to create event"
         )
 
 
@@ -576,7 +606,7 @@ async def list_calendar_events(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to list events: {str(e)}"
+            detail="Failed to list events"
         )
 
 
@@ -616,7 +646,7 @@ async def delete_calendar_event(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete event: {str(e)}"
+            detail="Failed to delete event"
         )
 
     if not deleted:
@@ -642,7 +672,7 @@ def list_integration_providers(
             category="calendar",
             enabled=True,
             configured=bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET),
-            status="ready",
+            status="ready" if bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET) else "not_configured",
             notes="OAuth calendar sync and availability checks",
         ),
         IntegrationProviderItem(
@@ -650,81 +680,62 @@ def list_integration_providers(
             category="calendar",
             enabled=True,
             configured=bool(settings.MICROSOFT_CLIENT_ID and settings.MICROSOFT_CLIENT_SECRET),
-            status="ready",
+            status="ready" if bool(settings.MICROSOFT_CLIENT_ID and settings.MICROSOFT_CLIENT_SECRET) else "not_configured",
             notes="Outlook calendar sync and availability checks",
         ),
         IntegrationProviderItem(
             key="workday_hrms",
             category="hrms",
             enabled=True,
-            configured=bool(os.getenv("WORKDAY_BASE_URL") and os.getenv("WORKDAY_API_TOKEN")),
-            status="ready" if bool(os.getenv("WORKDAY_BASE_URL") and os.getenv("WORKDAY_API_TOKEN")) else "stub",
+            configured=bool(live_setting("WORKDAY_BASE_URL") and live_setting("WORKDAY_API_TOKEN")),
+            status="ready" if bool(live_setting("WORKDAY_BASE_URL") and live_setting("WORKDAY_API_TOKEN")) else "not_configured",
             notes="HRMS connector (live when base URL + API token are configured)",
         ),
         IntegrationProviderItem(
             key="sap_successfactors_hrms",
             category="hrms",
             enabled=True,
-            configured=bool(os.getenv("SAP_SUCCESSFACTORS_BASE_URL") and os.getenv("SAP_SUCCESSFACTORS_API_TOKEN")),
-            status="ready" if bool(os.getenv("SAP_SUCCESSFACTORS_BASE_URL") and os.getenv("SAP_SUCCESSFACTORS_API_TOKEN")) else "stub",
+            configured=bool(live_setting("SAP_SUCCESSFACTORS_BASE_URL") and live_setting("SAP_SUCCESSFACTORS_API_TOKEN")),
+            status="ready" if bool(live_setting("SAP_SUCCESSFACTORS_BASE_URL") and live_setting("SAP_SUCCESSFACTORS_API_TOKEN")) else "not_configured",
             notes="HRMS connector (live when base URL + API token are configured)",
         ),
         IntegrationProviderItem(
             key="adp_payroll",
             category="payroll",
             enabled=True,
-            configured=bool(os.getenv("ADP_BASE_URL") and os.getenv("ADP_API_TOKEN")),
-            status="ready" if bool(os.getenv("ADP_BASE_URL") and os.getenv("ADP_API_TOKEN")) else "stub",
+            configured=bool(live_setting("ADP_BASE_URL") and live_setting("ADP_API_TOKEN")),
+            status="ready" if bool(live_setting("ADP_BASE_URL") and live_setting("ADP_API_TOKEN")) else "not_configured",
             notes="Payroll connector (live when base URL + API token are configured)",
         ),
         IntegrationProviderItem(
             key="razorpay_payroll",
             category="payroll",
             enabled=True,
-            configured=bool(os.getenv("RAZORPAY_BASE_URL") and os.getenv("RAZORPAY_API_TOKEN")),
-            status="ready" if bool(os.getenv("RAZORPAY_BASE_URL") and os.getenv("RAZORPAY_API_TOKEN")) else "stub",
+            configured=bool(live_setting("RAZORPAY_BASE_URL") and live_setting("RAZORPAY_API_TOKEN")),
+            status="ready" if bool(live_setting("RAZORPAY_BASE_URL") and live_setting("RAZORPAY_API_TOKEN")) else "not_configured",
             notes="Payroll connector (live when base URL + API token are configured)",
         ),
     ]
     return items
 
 
-def _run_stub_sync(provider: str, category: str, dry_run: bool) -> IntegrationSyncResponse:
-    seen = 12 if category == "hrms" else 8
-    changed = 0 if dry_run else (4 if category == "hrms" else 2)
-    details = (
-        "Dry run completed. No records changed."
-        if dry_run
-        else "Stub sync completed. Replace stub implementation with provider SDK/API call."
-    )
-    return IntegrationSyncResponse(
-        provider=provider,
-        category=category,
-        status="ok",
-        dry_run=dry_run,
-        records_seen=seen,
-        records_changed=changed,
-        details=details,
-    )
-
-
 def _run_live_sync(provider: str, category: str, dry_run: bool, db: Session) -> IntegrationSyncResponse:
     service = ProviderSyncService()
     if category == "hrms":
         if provider == "workday_hrms":
-            base_url = os.getenv("WORKDAY_BASE_URL", "").strip()
-            api_token = os.getenv("WORKDAY_API_TOKEN", "").strip()
+            base_url = live_setting("WORKDAY_BASE_URL").strip()
+            api_token = live_setting("WORKDAY_API_TOKEN").strip()
         else:
-            base_url = os.getenv("SAP_SUCCESSFACTORS_BASE_URL", "").strip()
-            api_token = os.getenv("SAP_SUCCESSFACTORS_API_TOKEN", "").strip()
+            base_url = live_setting("SAP_SUCCESSFACTORS_BASE_URL").strip()
+            api_token = live_setting("SAP_SUCCESSFACTORS_API_TOKEN").strip()
         result = service.run_hrms_sync(base_url=base_url, api_token=api_token, dry_run=dry_run, db=db)
     else:
         if provider == "adp_payroll":
-            base_url = os.getenv("ADP_BASE_URL", "").strip()
-            api_token = os.getenv("ADP_API_TOKEN", "").strip()
+            base_url = live_setting("ADP_BASE_URL").strip()
+            api_token = live_setting("ADP_API_TOKEN").strip()
         else:
-            base_url = os.getenv("RAZORPAY_BASE_URL", "").strip()
-            api_token = os.getenv("RAZORPAY_API_TOKEN", "").strip()
+            base_url = live_setting("RAZORPAY_BASE_URL").strip()
+            api_token = live_setting("RAZORPAY_API_TOKEN").strip()
         result = service.run_payroll_sync(base_url=base_url, api_token=api_token, dry_run=dry_run, db=db)
     return IntegrationSyncResponse(
         provider=provider,
@@ -741,46 +752,52 @@ def _run_live_sync(provider: str, category: str, dry_run: bool, db: Session) -> 
 def trigger_hrms_sync(
     payload: IntegrationSyncRequest,
     db: Session = Depends(get_db),
-    _hr: User = Depends(get_current_user),
+    _hr: User = Depends(require_roles(["hr", "admin"])),
 ):
     provider = payload.provider.strip().lower()
     allowed = {"workday_hrms", "sap_successfactors_hrms"}
     if provider not in allowed:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported HRMS provider")
     configured = {
-        "workday_hrms": bool(os.getenv("WORKDAY_BASE_URL") and os.getenv("WORKDAY_API_TOKEN")),
-        "sap_successfactors_hrms": bool(os.getenv("SAP_SUCCESSFACTORS_BASE_URL") and os.getenv("SAP_SUCCESSFACTORS_API_TOKEN")),
+        "workday_hrms": bool(live_setting("WORKDAY_BASE_URL") and live_setting("WORKDAY_API_TOKEN")),
+        "sap_successfactors_hrms": bool(live_setting("SAP_SUCCESSFACTORS_BASE_URL") and live_setting("SAP_SUCCESSFACTORS_API_TOKEN")),
     }
-    if configured.get(provider):
-        try:
-            return _run_live_sync(provider=provider, category="hrms", dry_run=payload.dry_run, db=db)
-        except Exception as exc:
-            if not payload.dry_run:
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Live HRMS sync failed: {str(exc)}")
-    return _run_stub_sync(provider=provider, category="hrms", dry_run=payload.dry_run)
+    if not configured.get(provider):
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"{provider} is not configured on this deployment; no sync was performed",
+        )
+    try:
+        return _run_live_sync(provider=provider, category="hrms", dry_run=payload.dry_run, db=db)
+    except Exception:
+        logger.warning("Live HRMS sync failed for %s", provider, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Live HRMS sync failed; see server logs")
 
 
 @router.post("/payroll/sync", response_model=IntegrationSyncResponse)
 def trigger_payroll_sync(
     payload: IntegrationSyncRequest,
     db: Session = Depends(get_db),
-    _hr: User = Depends(get_current_user),
+    _hr: User = Depends(require_roles(["hr", "admin"])),
 ):
     provider = payload.provider.strip().lower()
     allowed = {"adp_payroll", "razorpay_payroll"}
     if provider not in allowed:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported payroll provider")
     configured = {
-        "adp_payroll": bool(os.getenv("ADP_BASE_URL") and os.getenv("ADP_API_TOKEN")),
-        "razorpay_payroll": bool(os.getenv("RAZORPAY_BASE_URL") and os.getenv("RAZORPAY_API_TOKEN")),
+        "adp_payroll": bool(live_setting("ADP_BASE_URL") and live_setting("ADP_API_TOKEN")),
+        "razorpay_payroll": bool(live_setting("RAZORPAY_BASE_URL") and live_setting("RAZORPAY_API_TOKEN")),
     }
-    if configured.get(provider):
-        try:
-            return _run_live_sync(provider=provider, category="payroll", dry_run=payload.dry_run, db=db)
-        except Exception as exc:
-            if not payload.dry_run:
-                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Live payroll sync failed: {str(exc)}")
-    return _run_stub_sync(provider=provider, category="payroll", dry_run=payload.dry_run)
+    if not configured.get(provider):
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"{provider} is not configured on this deployment; no sync was performed",
+        )
+    try:
+        return _run_live_sync(provider=provider, category="payroll", dry_run=payload.dry_run, db=db)
+    except Exception:
+        logger.warning("Live payroll sync failed for %s", provider, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Live payroll sync failed; see server logs")
 
 
 @router.get("/teams/status")

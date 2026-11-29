@@ -1,5 +1,7 @@
+from ...config import live_setting
 import asyncio
-import os
+import hmac
+import logging
 from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel
@@ -16,6 +18,8 @@ from ...services.automation_rules import AutomationRulesService
 from ...services.email_draft import EmailDraftService, EMAIL_TYPES, TONES
 from ...services.email_sender import EmailSenderError, send_email_via_smtp
 from ...services.realtime_bus import realtime_bus
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/email", tags=["email"])
 
@@ -90,9 +94,10 @@ def create_email_draft(
             conversation_id=request.conversation_id,
         )
     except Exception as exc:
+        logger.warning("Email draft generation failed", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Could not generate email draft right now: {str(exc)}",
+            detail="Could not generate email draft right now. Please try again shortly.",
         ) from exc
     try:
         webhook_service.trigger_webhooks(
@@ -117,6 +122,20 @@ def send_email(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    is_privileged = str(getattr(current_user.role, "value", current_user.role)) in ("hr", "admin")
+    if not is_privileged:
+        # Employees may only mail themselves; anything else makes the company SMTP
+        # identity an open relay for phishing.
+        if request.to.strip().lower() != (current_user.email or "").lower() or any(v.strip() for v in request.cc):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Employees can only send email to their own address",
+            )
+    from ...middleware.rate_limit import get_rate_limiter
+    import asyncio as _aio
+    allowed, _count = _aio.run(get_rate_limiter().check_rate_limit(f"user:{current_user.id}", "email"))
+    if not allowed:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Email send quota exceeded")
     try:
         send_email_via_smtp(
             to=request.to.strip(),
@@ -150,11 +169,20 @@ def receive_inbound_email(
     x_email_hook_secret: Optional[str] = Header(default=None),
     db: Session = Depends(get_db),
 ):
-    configured_secret = os.getenv("EMAIL_HOOK_SECRET", "").strip()
-    if configured_secret and x_email_hook_secret != configured_secret:
+    configured_secret = str(live_setting("EMAIL_HOOK_SECRET") or "").strip()
+    if not configured_secret:
+        # Fail closed: an unset secret must never mean "no authentication".
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Inbound email is not configured (EMAIL_HOOK_SECRET)",
+        )
+    if not x_email_hook_secret or not hmac.compare_digest(
+        x_email_hook_secret.encode("utf-8"), configured_secret.encode("utf-8")
+    ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid inbound hook secret")
 
-    target_user = db.query(User).filter(User.email == payload.to_email.strip().lower()).first()
+    from sqlalchemy import func as _func
+    target_user = db.query(User).filter(_func.lower(User.email) == payload.to_email.strip().lower()).first()
     if not target_user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

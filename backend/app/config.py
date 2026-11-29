@@ -28,6 +28,43 @@ class Settings(BaseSettings):
     # AZURE_OPENAI_DEPLOYMENT when empty.
     AZURE_OPENAI_FAST_DEPLOYMENT: str = ""
     AZURE_OPENAI_API_VERSION: str = "2024-12-01-preview"
+    # ---- AI provider plumbing (see ai_client/__init__.py) -----------------
+    # "auto" picks plain OpenAI when OPENAI_API_KEY is set and Azure is not
+    # configured, else Azure. Force with "azure" | "openai" | "mock".
+    AI_PROVIDER: str = "auto"
+    # Plain OpenAI (or any OpenAI-compatible server via OPENAI_BASE_URL).
+    OPENAI_API_KEY: str = ""
+    OPENAI_MODEL: str = "gpt-4o-mini"
+    OPENAI_FAST_MODEL: str = ""
+    OPENAI_BASE_URL: str = ""
+    OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
+    AZURE_OPENAI_EMBEDDING_DEPLOYMENT: str = ""
+    AZURE_OPENAI_RETRY_ATTEMPTS: int = 1
+    # Hard per-request timeout for every model call (seconds).
+    AI_REQUEST_TIMEOUT_SECONDS: float = 30.0
+    AI_MAX_RETRIES: int = 1
+    # Max time a streamed chat reply may take before falling back (ms).
+    CHAT_STREAM_TIMEOUT_MS: int = 12000
+    # Where attachments are stored (empty = backend/uploads, outside the source tree).
+    UPLOAD_DIR: str = ""
+    MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
+    # Mask Aadhaar / PAN / card / IFSC numbers before text is sent to the model.
+    AI_REDACT_PII: bool = True
+    # Neutralise obvious prompt-injection attempts before text reaches the model.
+    AI_INJECTION_GUARD: bool = True
+    # Crisis / self-harm gate: notify HR's wellbeing contact (no message text).
+    CRISIS_NOTIFY_HR: bool = True
+    # Optional override of the emergency-number sentence in the crisis reply.
+    CRISIS_EMERGENCY_TEXT: str = ""
+    # RAG: minimum blended (0.7*cosine + 0.3*keyword) score for a chunk to count as a hit.
+    RAG_MIN_SCORE: float = 0.4
+    # Extra model call that rewrites long free-chat replies shorter. Off: it can
+    # replace a good answer with a worse one and costs a second round trip.
+    CHAT_COMPRESS_REPLIES: bool = False
+    # Optional JSON object {"question phrase": "answer"} of REAL company facts the
+    # bot may state directly (e.g. {"who is the ceo": "..."}). Empty = every company
+    # fact must come from the policy knowledge base or the bot says it is unavailable.
+    COMPANY_FAQ_JSON: str = ""
     # Signs every session JWT. The value below is a placeholder that is public
     # in this repository — it is not a usable default. validate_security_settings()
     # refuses to start the app while it is still in place; see that function.
@@ -75,6 +112,8 @@ class Settings(BaseSettings):
 
     LIFE_WEATHER_BASE_URL: str = "https://api.open-meteo.com/v1/forecast"
     LIFE_GEOCODE_BASE_URL: str = "https://geocoding-api.open-meteo.com/v1/search"
+    # City used for "weather" questions that name no city. Empty = the bot asks.
+    LIFE_DEFAULT_CITY: str = ""
     LIFE_PLACES_API_URL: str = ""
     LIFE_PLACES_API_KEY: str = ""
     LIFE_CAFETERIA_MENU_JSON: str = ""
@@ -168,6 +207,92 @@ class Settings(BaseSettings):
     # when this is false — see main.py.
     ENABLE_DEMO_LOGIN: bool = False
 
+    # ---- Deployment / environment -------------------------------------
+    # "development" | "test" | "staging" | "production". Production-only checks in
+    # validate_security_settings() key off this.
+    ENVIRONMENT: str = "development"
+    TESTING: bool = False
+    DB_CREATE_ALL: bool = False
+    ENABLE_ALERT_BACKGROUND: bool = True
+    ENABLE_RAG: bool = True
+    ENABLE_PROACTIVE: bool = True
+    ENABLE_EVENT_BUS: bool = True
+    ENABLE_ANALYTICS_EVENTS: bool = True
+    ENABLE_TICKET_BULK_ACTIONS: bool = True
+    ALERT_SCAN_INTERVAL_SECONDS: int = 86400
+    # Comma-separated frontend origins allowed by CORS (empty = local dev defaults).
+    CORS_ALLOW_ORIGINS: str = ""
+    FRONTEND_BASE_URL: str = ""
+    ANNUAL_LEAVE_DAYS: int = 25
+    MONTHLY_AI_BUDGET: int = 1000
+    CIRCUIT_BREAKER_FAILURES: int = 5
+    CIRCUIT_BREAKER_TIMEOUT: int = 60
+    CIRCUIT_BREAKER_SUCCESS: int = 2
+    MARK_ENCRYPTION_KEY: str = ""
+    SENTRY_DSN: str = ""
+    SENTRY_TRACES_SAMPLE_RATE: float = 0.1
+    SENTRY_ENVIRONMENT: str = "development"
+    SENTRY_RELEASE: str = ""
+    CELERY_BROKER_URL: str = ""
+    CELERY_RESULT_BACKEND: str = ""
+    CHAT_STREAM_TIMEOUT_MS: int = 12000
+
+    # ---- Inbound email / outbound mail ---------------------------------
+    # Shared secret for POST /email/inbound (X-Email-Hook-Secret). Required: the
+    # endpoint answers 503 while it is unset instead of failing open.
+    EMAIL_HOOK_SECRET: str = ""
+    # Public self-registration is off by default (invite via POST /users).
+    ALLOW_SELF_REGISTRATION: bool = False
+    # Comma-separated allowed email domains for self-registration (empty = any).
+    SELF_REGISTRATION_ALLOWED_DOMAINS: str = ""
+    PASSWORD_MIN_LENGTH: int = 10
+    LOGIN_MAX_FAILURES: int = 8
+    LOGIN_LOCKOUT_MINUTES: int = 15
+
+    # ---- Rate limiting / proxies ---------------------------------------
+    # Comma-separated proxy IPs/CIDRs whose X-Forwarded-For is trusted ("*" = any).
+    TRUSTED_PROXY_IPS: str = ""
+    RATE_LIMIT_API_PER_HOUR: int = 2000
+    RATE_LIMIT_CHAT_PER_HOUR: int = 200
+    RATE_LIMIT_AI_PER_HOUR: int = 100
+    RATE_LIMIT_AUTH_PER_HOUR: int = 60
+
+    # ---- Webhooks --------------------------------------------------------
+    # Allow webhook targets on private/loopback networks (local dev only).
+    WEBHOOK_ALLOW_PRIVATE_URLS: bool = False
+
+    # ---- SSO (OIDC) -------------------------------------------------------
+    OIDC_CLIENT_ID: str = ""
+    OIDC_CLIENT_SECRET: str = ""
+    OIDC_ISSUER: str = ""
+    OIDC_PROVIDER_NAME: str = "SSO"
+    OIDC_SCOPES: str = "openid email profile"
+    OIDC_PROVIDER_KEY: str = "oidc"
+    OIDC_REDIRECT_URI: str = ""
+    OIDC_AUTO_PROVISION: bool = True
+
+    # ---- Billing ----------------------------------------------------------
+    STRIPE_API_KEY: str = ""
+    STRIPE_SUBSCRIPTION_ID: str = ""
+    STRIPE_CUSTOMER_ID: str = ""
+    BILLING_SEAT_LIMIT: int = 0
+    BILLING_RENEWAL_DAYS: int = 30
+    BILLING_PLAN_NAME: str = ""
+    BILLING_PLAN_TIER: str = ""
+    BILLING_CYCLE: str = ""
+    BILLING_CURRENCY: str = "USD"
+    BILLING_MONTHLY_ESTIMATE: float = 0.0
+
+    # ---- HRMS / payroll providers ----------------------------------------
+    WORKDAY_BASE_URL: str = ""
+    WORKDAY_API_TOKEN: str = ""
+    SAP_SUCCESSFACTORS_BASE_URL: str = ""
+    SAP_SUCCESSFACTORS_API_TOKEN: str = ""
+    ADP_BASE_URL: str = ""
+    ADP_API_TOKEN: str = ""
+    RAZORPAY_BASE_URL: str = ""
+    RAZORPAY_API_TOKEN: str = ""
+
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
@@ -176,6 +301,33 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def live_setting(name: str):
+    """Read a setting, letting a live process env var override the loaded value.
+
+    ``Settings`` already merges ``.env`` with the process environment at import
+    time; consulting ``os.environ`` first additionally honours values changed at
+    runtime (tests, operators using a process manager) while still falling back
+    to ``.env``-provided values -- unlike a bare ``os.getenv``.
+    """
+    default = getattr(settings, name)
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    if isinstance(default, bool):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(default, int):
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+    if isinstance(default, float):
+        try:
+            return float(raw)
+        except ValueError:
+            return default
+    return raw
 
 
 class InsecureConfiguration(RuntimeError):
@@ -210,3 +362,41 @@ def validate_security_settings(config: Optional[Settings] = None) -> None:
             "forgeable by anyone who has read the source. Generate one with: "
             'python -c "import secrets; print(secrets.token_urlsafe(48))"'
         )
+
+    if (config.ENVIRONMENT or "").strip().lower() == "production":
+        problems = []
+        if len(secret) < 32:
+            problems.append("SECRET_KEY must be at least 32 characters")
+        if config.ENABLE_DEMO_LOGIN:
+            problems.append("ENABLE_DEMO_LOGIN must be false")
+        if config.ALLOW_HEADER_ROLE_AUTH:
+            problems.append("ALLOW_HEADER_ROLE_AUTH must be false")
+        if config.AI_USE_MOCK:
+            problems.append("AI_USE_MOCK must be false")
+        if config.DB_CREATE_ALL:
+            problems.append("DB_CREATE_ALL must be false (schema is owned by alembic)")
+        if config.DATABASE_URL.startswith("sqlite"):
+            problems.append("DATABASE_URL must not be SQLite")
+        if not (config.CORS_ALLOW_ORIGINS or "").strip():
+            problems.append("CORS_ALLOW_ORIGINS must list the production frontend origin(s)")
+        if problems:
+            raise InsecureConfiguration(
+                "Refusing to start with ENVIRONMENT=production: " + "; ".join(problems)
+            )
+
+
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:8080", "http://localhost:5173", "http://localhost:3000",
+    "http://127.0.0.1:8080", "http://127.0.0.1:5173", "http://127.0.0.1:3000",
+]
+
+
+def allowed_frontend_origins() -> list:
+    """Origins this deployment trusts for browser redirects and CORS."""
+    raw = str(live_setting("CORS_ALLOW_ORIGINS") or "").strip()
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()] if raw else list(DEFAULT_CORS_ORIGINS)
+    for extra in (live_setting("FRONTEND_BASE_URL"), live_setting("VITE_API_URL")):
+        extra = str(extra or "").strip().rstrip("/")
+        if extra and extra not in origins:
+            origins.append(extra)
+    return origins

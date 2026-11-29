@@ -8,6 +8,7 @@ import type { Employee } from "@/lib/domain-types";
 import { Avatar, SentimentBadge } from "@/components/ui-bits";
 import { Search, ArrowUpRight, Zap, Moon } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { parseServerDate } from "@/lib/utils";
 
 type DirectoryError = "none" | "auth" | "forbidden" | "network";
 
@@ -17,7 +18,7 @@ type DirectoryError = "none" | "auth" | "forbidden" | "network";
  *  and someone who simply had a quiet few days is not a data-quality problem. */
 function staleLabel(iso?: string): string | null {
   if (!iso) return null;
-  const updated = new Date(iso).getTime();
+  const updated = parseServerDate(iso).getTime();
   if (Number.isNaN(updated)) return null;
   const days = Math.floor((Date.now() - updated) / 86_400_000);
   if (days < 7) return null;
@@ -305,7 +306,7 @@ export default function Employees() {
                   {staleLabel(e.sentimentLastUpdatedAt) ? (
                     <span
                       className="text-[10px] px-1.5 py-0.5 rounded border border-border bg-secondary/60 text-muted-foreground"
-                      title={`Sentiment last updated ${new Date(e.sentimentLastUpdatedAt as string).toLocaleString()}`}
+                      title={`Sentiment last updated ${parseServerDate(e.sentimentLastUpdatedAt as string).toLocaleString()}`}
                     >
                       {staleLabel(e.sentimentLastUpdatedAt)}
                     </span>

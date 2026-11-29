@@ -16,7 +16,7 @@ class OnboardingBuddy(Base):
     assigned_at = Column(DateTime, default=utcnow_naive)
     active_until = Column(DateTime, nullable=True)
     is_active = Column(Boolean, default=True, index=True)
-    assigned_by = Column(UUID, ForeignKey("users.id"), nullable=True)
+    assigned_by = Column(UUID, ForeignKey("users.id"), nullable=True, index=True)
     notes = Column(String(1000))
 
     user = relationship("User", foreign_keys=[user_id], back_populates="onboarding_assignments")

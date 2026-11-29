@@ -9,6 +9,7 @@ import {
   type CalendarStatus,
 } from "@/lib/api/calendar";
 import { cn } from "@/lib/utils";
+import { parseServerDate } from "@/lib/utils";
 
 const PROVIDERS: { key: CalendarProvider; label: string; tone: string }[] = [
   { key: "google", label: "Google Calendar", tone: "bg-card hover:bg-secondary" },
@@ -78,7 +79,7 @@ export function CalendarConnectCard() {
                 <div className="text-[11px] text-muted-foreground mt-1">
                   {isConnected
                     ? status?.connected_at
-                      ? `Connected ${new Date(status.connected_at).toLocaleDateString()}`
+                      ? `Connected ${parseServerDate(status.connected_at).toLocaleDateString()}`
                       : "Connected"
                     : "Not connected"}
                 </div>

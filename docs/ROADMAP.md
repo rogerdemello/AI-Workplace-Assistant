@@ -139,7 +139,8 @@ B. HR visibility & trust
        already showed this for high-risk rows. Privacy-safe: no raw text.
 
 C. Quality & operations
-   [~] Load test chat + analytics under expected concurrent users.
+   [x] Load test chat + analytics: scripts/load_test.py, results and budgets in docs/LOAD_TEST.md (Postgres+Redis, 60 concurrent
+       employees, 0 errors, budgets met on a laptop). Still needed: a run against real staging hardware with a live model.
        Harness exists: backend/scripts/loadtest.py, reports p50/p95/p99 and
        errors per endpoint. NOT YET RUN against a realistic environment — a
        local SQLite run measures SQLite, not the deployment.

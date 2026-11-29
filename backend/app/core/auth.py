@@ -12,6 +12,7 @@ from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
 from ..config import settings
+from ..database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,10 @@ def _decode_mark_jwt(token: str) -> Optional[dict[str, Any]]:
     if not secret:
         return None
     try:
-        payload = jwt.decode(token, secret, algorithms=["HS256"], options={"verify_aud": False})
+        payload = jwt.decode(
+            token, secret, algorithms=[settings.ALGORITHM],
+            options={"verify_aud": False, "require_exp": True},
+        )
         return payload
     except JWTError:
         return None
@@ -71,9 +75,26 @@ def decode_supabase_jwt(token: str) -> dict[str, Any]:
     return result
 
 
+def resolve_mark_user(db: Session, payload: dict[str, Any]):
+    """Load the DB user behind a verified MARK token; None if missing."""
+    from ..models.user import User
+
+    user = None
+    sub = payload.get("sub")
+    try:
+        if sub:
+            user = db.query(User).filter(User.id == UUID(str(sub))).first()
+    except (ValueError, TypeError):
+        user = None
+    if user is None and payload.get("email"):
+        user = db.query(User).filter(User.email == payload.get("email")).first()
+    return user
+
+
 def get_hr_context(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     x_user_role: Optional[str] = Header(None, alias="X-User-Role"),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """
     Resolve HR identity from:
@@ -87,15 +108,23 @@ def get_hr_context(
         # ── 1. Try MARK app JWT first ──────────────────────────────────────────
         mark_payload = _decode_mark_jwt(token)
         if mark_payload:
-            role = mark_payload.get("role", "").lower()
+            from ..models.user import UserStatus
+
+            # The role in the token is only a hint: re-check the account in the DB on
+            # every request so deactivation or demotion takes effect immediately.
+            user = resolve_mark_user(db, mark_payload)
+            if user is None:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found for the provided token")
+            if user.status != UserStatus.active:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user account")
+            role = (user.role.value if hasattr(user.role, "value") else str(user.role or "")).lower()
             if _is_hr_role(role):
                 return {
-                    "sub": mark_payload.get("sub"),
+                    "sub": str(user.id),
                     "role": role,
-                    "email": mark_payload.get("email"),
+                    "email": user.email,
                     "jwt_payload": mark_payload,
                 }
-            # Token valid but wrong role
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"HR or admin role required (got: {role or 'none'})",

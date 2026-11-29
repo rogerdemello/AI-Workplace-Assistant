@@ -103,7 +103,7 @@ export default function EmailAssistant() {
       cc: ccEmails,
     });
     setSending(false);
-    if (!result.ok) {
+    if (result.ok === false) {
       setSendStatus(result.error);
       toast.error(result.error);
       return;

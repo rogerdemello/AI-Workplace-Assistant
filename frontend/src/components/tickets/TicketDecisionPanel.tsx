@@ -340,7 +340,7 @@ export function TicketDecisionPanel({
               <div className="mt-6 space-y-4">
                 <Field label="Category" value={selected.category} />
                 <Field label="Raised by" value={raisedByLabel(selected.raisedBy || "")} />
-                <Field label="Assigned to" value={selected.assignedTo ? (nameByUserId[selected.assignedTo] || selected.assignedTo) : "Priya Sharma (HR Business Partner)"} />
+                <Field label="Assigned to" value={selected.assignedTo ? (nameByUserId[selected.assignedTo] || selected.assignedTo) : "Unassigned"} />
                 <Field label="Priority reason" value={`${selected.priority} (${selected.priorityReason})`} />
                 <Field label="Created" value={selected.createdAt} />
                 <Field label="Updated" value={selected.updatedAt} />
@@ -368,7 +368,7 @@ export function TicketDecisionPanel({
                     {relatedTickets.map((row) => (
                       <li key={row.id} className="text-xs rounded-md border border-border p-2">
                         <div className="font-medium">{row.id}</div>
-                        <div className="text-muted-foreground mt-1 line-clamp-2">{row.query}</div>
+                        <div className="text-muted-foreground mt-1 line-clamp-2">{(row as any).summary ?? (row as any).query ?? ""}</div>
                       </li>
                     ))}
                   </ul>

@@ -2,8 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from uuid import UUID
-from datetime import datetime, timedelta, time
-from pydantic import BaseModel, ConfigDict
+from datetime import datetime, timedelta, time, timezone
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ...database import get_db
 from ...core.time import utcnow_naive
@@ -15,18 +15,22 @@ router = APIRouter(prefix="/rooms", tags=["rooms"])
 
 
 # Pydantic Schemas
+MAX_BOOKING_HOURS = 12
+MAX_BOOKING_ADVANCE_DAYS = 366
+
+
 class RoomCreate(BaseModel):
-    name: str
-    capacity: int
-    location: Optional[str] = None
-    facilities: List[str] = []
+    name: str = Field(..., min_length=1, max_length=100)
+    capacity: int = Field(..., gt=0, le=10000)
+    location: Optional[str] = Field(default=None, max_length=100)
+    facilities: List[str] = Field(default_factory=list, max_length=50)
 
 
 class RoomUpdate(BaseModel):
-    name: Optional[str] = None
-    capacity: Optional[int] = None
-    location: Optional[str] = None
-    facilities: Optional[List[str]] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    capacity: Optional[int] = Field(default=None, gt=0, le=10000)
+    location: Optional[str] = Field(default=None, max_length=100)
+    facilities: Optional[List[str]] = Field(default=None, max_length=50)
     is_active: Optional[bool] = None
 
 
@@ -42,11 +46,23 @@ class RoomResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+def _to_naive_utc(value: datetime) -> datetime:
+    """Timezone-aware inputs (the UI sends ISO strings ending in Z) become naive UTC."""
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
 class RoomBookingCreate(BaseModel):
     room_id: UUID
-    title: str
+    title: str = Field(..., min_length=1, max_length=255)
     start_time: datetime
     end_time: datetime
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _normalise_tz(cls, v):
+        return _to_naive_utc(v)
 
 
 class RoomBookingResponse(BaseModel):
@@ -114,10 +130,22 @@ def get_available_slots(bookings: List[RoomBooking], date: datetime, slot_durati
     return slots
 
 
+def _ensure_unique_name(db: Session, name: str, exclude_id: Optional[UUID] = None) -> None:
+    """Two active rooms with the same name make the booking UI ambiguous."""
+    from sqlalchemy import func as _func
+
+    q = db.query(Room).filter(_func.lower(Room.name) == name.strip().lower(), Room.is_active == True)  # noqa: E712
+    if exclude_id is not None:
+        q = q.filter(Room.id != exclude_id)
+    if q.first():
+        raise HTTPException(status_code=409, detail="A room with this name already exists")
+
+
 # Admin routes - Room CRUD
-@router.post("", response_model=RoomResponse, dependencies=[Depends(require_roles(["admin"]))])
+@router.post("", response_model=RoomResponse, dependencies=[Depends(require_roles(["admin", "hr"]))])
 def create_room(room: RoomCreate, db: Session = Depends(get_db)):
-    """Create a new room (admin only)."""
+    """Create a new room (admin/HR)."""
+    _ensure_unique_name(db, room.name)
     db_room = Room(
         name=room.name,
         capacity=room.capacity,
@@ -138,9 +166,11 @@ def list_rooms(
     db: Session = Depends(get_db),
     _user: User = Depends(get_current_user),
 ):
-    """List all rooms with optional filters."""
+    """List all rooms with optional filters. Only HR/admin may include deactivated rooms."""
     query = db.query(Room)
-    
+
+    if include_inactive and _user.role not in [UserRole.admin, UserRole.hr]:
+        include_inactive = False
     if not include_inactive:
         query = query.filter(Room.is_active == True)
     
@@ -156,6 +186,35 @@ def list_rooms(
     return rooms
 
 
+@router.get("/bookings", response_model=List[RoomBookingResponse], dependencies=[Depends(require_roles(["admin", "hr"]))])
+def get_all_bookings(
+    room_id: Optional[UUID] = Query(None, description="Filter by room ID"),
+    date: Optional[str] = Query(None, description="Filter by date (YYYY-MM-DD)"),
+    limit: int = Query(200, ge=1, le=1000),
+    db: Session = Depends(get_db)
+):
+    """Get all room bookings (admin/HR only)."""
+    query = db.query(RoomBooking)
+    
+    if room_id:
+        query = query.filter(RoomBooking.room_id == room_id)
+    
+    if date:
+        try:
+            filter_date = datetime.strptime(date, "%Y-%m-%d")
+            start_of_day = datetime.combine(filter_date.date(), time(0, 0))
+            end_of_day = datetime.combine(filter_date.date(), time(23, 59, 59))
+            query = query.filter(
+                RoomBooking.start_time >= start_of_day,
+                RoomBooking.start_time <= end_of_day
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
+    
+    bookings = query.order_by(RoomBooking.start_time.desc()).limit(limit).all()
+    return bookings
+
+
 @router.get("/{room_id}", response_model=RoomResponse)
 def get_room(
     room_id: UUID,
@@ -169,14 +228,15 @@ def get_room(
     return room
 
 
-@router.patch("/{room_id}", response_model=RoomResponse, dependencies=[Depends(require_roles(["admin"]))])
+@router.patch("/{room_id}", response_model=RoomResponse, dependencies=[Depends(require_roles(["admin", "hr"]))])
 def update_room(room_id: UUID, room_update: RoomUpdate, db: Session = Depends(get_db)):
-    """Update a room (admin only)."""
+    """Update a room (admin/HR)."""
     room = db.query(Room).filter(Room.id == room_id).first()
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
     
     if room_update.name is not None:
+        _ensure_unique_name(db, room_update.name, exclude_id=room.id)
         room.name = room_update.name
     if room_update.capacity is not None:
         room.capacity = room_update.capacity
@@ -192,9 +252,9 @@ def update_room(room_id: UUID, room_update: RoomUpdate, db: Session = Depends(ge
     return room
 
 
-@router.delete("/{room_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_roles(["admin"]))])
+@router.delete("/{room_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_roles(["admin", "hr"]))])
 def delete_room(room_id: UUID, db: Session = Depends(get_db)):
-    """Delete a room (admin only) - soft delete by setting is_active to False."""
+    """Delete a room (admin/HR) - soft delete by setting is_active to False."""
     room = db.query(Room).filter(Room.id == room_id).first()
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
@@ -252,7 +312,9 @@ def book_room(
 ):
     """Book a room for a specific time slot."""
     # Verify room exists and is active
-    room = db.query(Room).filter(Room.id == booking.room_id).first()
+    # Row lock on the room serialises concurrent bookings of the same room on
+    # databases that support it (no-op on SQLite), closing the check-then-insert race.
+    room = db.query(Room).filter(Room.id == booking.room_id).with_for_update().first()
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
     if not room.is_active:
@@ -264,6 +326,11 @@ def book_room(
     
     if booking.start_time < utcnow_naive():
         raise HTTPException(status_code=400, detail="Cannot book for a past time")
+
+    if booking.end_time - booking.start_time > timedelta(hours=MAX_BOOKING_HOURS):
+        raise HTTPException(status_code=400, detail=f"Bookings are limited to {MAX_BOOKING_HOURS} hours")
+    if booking.start_time > utcnow_naive() + timedelta(days=MAX_BOOKING_ADVANCE_DAYS):
+        raise HTTPException(status_code=400, detail="Cannot book that far in advance")
     
     # Check for booking conflicts
     conflict = check_booking_conflict(db, booking.room_id, booking.start_time, booking.end_time)
@@ -297,34 +364,6 @@ def get_my_bookings(
     bookings = db.query(RoomBooking).filter(
         RoomBooking.user_id == current_user.id
     ).order_by(RoomBooking.start_time.desc()).all()
-    return bookings
-
-
-@router.get("/bookings", response_model=List[RoomBookingResponse], dependencies=[Depends(require_roles(["admin", "hr"]))])
-def get_all_bookings(
-    room_id: Optional[UUID] = Query(None, description="Filter by room ID"),
-    date: Optional[str] = Query(None, description="Filter by date (YYYY-MM-DD)"),
-    db: Session = Depends(get_db)
-):
-    """Get all room bookings (admin/HR only)."""
-    query = db.query(RoomBooking)
-    
-    if room_id:
-        query = query.filter(RoomBooking.room_id == room_id)
-    
-    if date:
-        try:
-            filter_date = datetime.strptime(date, "%Y-%m-%d")
-            start_of_day = datetime.combine(filter_date.date(), time(0, 0))
-            end_of_day = datetime.combine(filter_date.date(), time(23, 59, 59))
-            query = query.filter(
-                RoomBooking.start_time >= start_of_day,
-                RoomBooking.start_time <= end_of_day
-            )
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
-    
-    bookings = query.order_by(RoomBooking.start_time.desc()).all()
     return bookings
 
 

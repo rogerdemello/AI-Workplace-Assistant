@@ -73,7 +73,7 @@ def test_manager_team_shows_leave_balance(client, db):
     assert report_row["leave_balance"] == 23
 
 
-def test_send_email_endpoint_uses_smtp(client, auth_headers, monkeypatch):
+def test_send_email_endpoint_uses_smtp(client, hr_auth_headers, monkeypatch):
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     monkeypatch.setenv("SMTP_PORT", "587")
     monkeypatch.setenv("SMTP_USERNAME", "mailer@example.com")
@@ -89,7 +89,7 @@ def test_send_email_endpoint_uses_smtp(client, auth_headers, monkeypatch):
     with patch("app.services.email_sender.smtplib.SMTP", return_value=smtp_context):
         response = client.post(
             "/api/v1/email/send",
-            headers=auth_headers,
+            headers=hr_auth_headers,
             json={
                 "to": "recipient@example.com",
                 "subject": "Hello",

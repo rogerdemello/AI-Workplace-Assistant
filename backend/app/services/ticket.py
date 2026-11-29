@@ -60,6 +60,18 @@ class TicketService:
         if existing:
             return existing, False
 
+        # (user_id, hash) is unique. A closed/old ticket with identical text must
+        # not make re-filing fail, so retire its hash (relatedness is best-effort).
+        stale = (
+            self.db.query(Ticket)
+            .filter(Ticket.user_id == user_id, Ticket.hash == ticket_hash)
+            .all()
+        )
+        for old in stale:
+            old.hash = (ticket_hash[:40] + "~" + uuid.uuid4().hex[:23])[:64]
+        if stale:
+            self.db.flush()
+
         ticket = Ticket(
             user_id=user_id,
             query=query,

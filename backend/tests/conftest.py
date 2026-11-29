@@ -22,6 +22,10 @@ os.environ["SECRET_KEY"] = "test-secret-key"
 os.environ["ALGORITHM"] = "HS256"
 os.environ["REDIS_URL"] = "redis://localhost:6379"
 os.environ["TESTING"] = "1"
+# Isolate the suite from a developer's local .env (pydantic-settings reads it, and
+# real env vars win). Without these, a local demo setup flips security-posture tests.
+os.environ["ENABLE_DEMO_LOGIN"] = "false"
+os.environ["AI_USE_MOCK"] = "false"
 os.environ["FAST_CHAT_MODE"] = "true"
 os.environ["CHAT_SKIP_INTELLIGENCE_SNAPSHOT"] = "false"
 # Inbound WhatsApp webhook tests don't sign their TestClient requests; turn off

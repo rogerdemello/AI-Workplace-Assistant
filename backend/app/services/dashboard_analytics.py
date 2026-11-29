@@ -57,8 +57,22 @@ def _explain_risk(risk_factors: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         key=lambda kv: kv[1],
         reverse=True,
     )
+    # The sentiment component is (100 - score) * 0.4, so a perfectly neutral 50 still
+    # contributes 20 points. Labelling that "Negative sentiment" told HR someone was
+    # unhappy when they had only ever written neutral text; name it for what it is.
+    evidence = risk_factors.get("evidence") if isinstance(risk_factors.get("evidence"), dict) else {}
+    try:
+        sentiment_score = float(evidence.get("sentiment_score"))
+    except (TypeError, ValueError):
+        sentiment_score = None
+    labels = dict(_RISK_FACTOR_LABELS)
+    if sentiment_score is not None:
+        if sentiment_score >= 60:
+            labels["negativity"] = "Sentiment below the maximum (positive overall)"
+        elif sentiment_score >= 40:
+            labels["negativity"] = "Neutral sentiment baseline (not negative)"
     top = [
-        f"{_RISK_FACTOR_LABELS.get(name, name)} ({value:.0f} pts)"
+        f"{labels.get(name, name)} ({value:.0f} pts)"
         for name, value in ranked
         if value > 0
     ][:3]
@@ -492,20 +506,31 @@ def _human_last_active(dt: Optional[datetime]) -> str:
     return f"{delta.days} days ago"
 
 
-def employee_insights_for_hr(db: Session, limit: int = 50) -> List[Dict[str, Any]]:
-    """Employees + sentiment/risk derived from messages and tickets (batched for performance)."""
-    limit = max(1, min(limit, 200))
+MAX_INSIGHT_ROWS = 5000
+
+
+def employee_insights_for_hr(
+    db: Session, limit: int = 50, user_ids: Optional[List[Any]] = None
+) -> List[Dict[str, Any]]:
+    """Employees + sentiment/risk derived from messages and tickets (batched for performance).
+
+    ``user_ids`` scopes the computation to specific people in SQL (a manager's
+    reports, one profile) instead of computing a clamped org-wide list and
+    filtering it in Python, which silently dropped anyone outside the first rows.
+    """
+    limit = max(1, min(limit, MAX_INSIGHT_ROWS))
 
     dept_name = {str(r.id): r.name for r in db.query(Department).all()}
 
-    users = (
-        db.query(User)
-        .filter(User.role == UserRole.employee, User.status == UserStatus.active)
-        .order_by(User.updated_at.desc())
-        .limit(limit)
-        .all()
-    )
-    if not users:
+    user_query = db.query(User).filter(User.status == UserStatus.active)
+    if user_ids is not None:
+        if not user_ids:
+            return []
+        user_query = user_query.filter(User.id.in_(list(user_ids)))
+    else:
+        user_query = user_query.filter(User.role == UserRole.employee)
+    users = user_query.order_by(User.updated_at.desc()).limit(limit).all()
+    if not users and user_ids is None:
         user_ids = [row[0] for row in db.query(func.distinct(Ticket.user_id)).limit(limit).all()]
         users = db.query(User).filter(User.id.in_(user_ids)).all() if user_ids else []
 
@@ -555,7 +580,7 @@ def employee_insights_for_hr(db: Session, limit: int = 50) -> List[Dict[str, Any
     # Bulk fetch sentiment logs per user
     all_logs = (
         db.query(SentimentLog)
-        .filter(SentimentLog.employee_id.in_(user_ids))
+        .filter(SentimentLog.employee_id.in_(user_ids), SentimentLog.created_at >= now - timedelta(days=180))
         .all()
     )
     logs_by_user: Dict[str, List[SentimentLog]] = defaultdict(list)
@@ -688,22 +713,17 @@ def employee_insights_for_hr(db: Session, limit: int = 50) -> List[Dict[str, Any
 
 def employee_insights_for_manager(db: Session, manager_id: UUID, limit: int = 50) -> List[Dict[str, Any]]:
     """Manager-scoped view of direct reports only."""
-    limit = max(1, min(limit, 200))
+    limit = max(1, min(limit, MAX_INSIGHT_ROWS))
     reports = (
         db.query(User.id)
-        .filter(
-            User.role == UserRole.employee,
-            User.status == UserStatus.active,
-            User.manager_id == manager_id,
-        )
+        .filter(User.status == UserStatus.active, User.manager_id == manager_id)
         .all()
     )
-    report_id_set = {str(row[0]) for row in reports}
-    if not report_id_set:
+    report_ids = [row[0] for row in reports]
+    if not report_ids:
         return []
 
-    all_insights = employee_insights_for_hr(db=db, limit=1000)
-    filtered = [row for row in all_insights if row.get("id") in report_id_set]
+    filtered = employee_insights_for_hr(db=db, limit=MAX_INSIGHT_ROWS, user_ids=report_ids)
     filtered.sort(key=lambda x: int(x.get("risk_score", 0)), reverse=True)
     return filtered[:limit]
 
@@ -854,7 +874,7 @@ def compute_weekly_quality(db: Session, window_days: int = 7) -> Dict[str, Any]:
 
 def manager_effectiveness_for_hr(db: Session, limit: int = 50) -> List[Dict[str, Any]]:
     """Compute manager effectiveness from team sentiment, risk, engagement, and complaints."""
-    limit = max(1, min(limit, 200))
+    limit = max(1, min(limit, MAX_INSIGHT_ROWS))
     since = utcnow_naive() - timedelta(days=30)
 
     all_active_users = db.query(User).filter(User.status == UserStatus.active).all()
@@ -862,7 +882,7 @@ def manager_effectiveness_for_hr(db: Session, limit: int = 50) -> List[Dict[str,
     manager_id_set = {str(u.manager_id) for u in all_active_employees if u.manager_id is not None}
     managers = [u for u in all_active_users if str(u.id) in manager_id_set]
 
-    employee_rows = employee_insights_for_hr(db, limit=1000)
+    employee_rows = employee_insights_for_hr(db, limit=MAX_INSIGHT_ROWS)
     employee_by_id = {row["id"]: row for row in employee_rows}
 
     results: List[Dict[str, Any]] = []

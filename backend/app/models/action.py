@@ -31,7 +31,7 @@ class HRAction(Base):
     status = Column(SQLEnum(HRActionStatus), default=HRActionStatus.pending, index=True)
     scheduled_at = Column(DateTime, nullable=True, index=True)
     completed_at = Column(DateTime, nullable=True)
-    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow_naive, index=True)
     updated_at = Column(DateTime, default=utcnow_naive, onupdate=utcnow_naive)

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from typing import List
 from uuid import UUID
@@ -8,7 +8,7 @@ from ...schemas.webhook import (
     WebhookCreate, WebhookUpdate, WebhookResponse,
     WebhookDeliveryResponse, SlackConfigCreate, SlackConfigUpdate, SlackConfigResponse
 )
-from ...auth import get_current_user
+from ...auth import require_roles
 from ...models.user import User
 from ...models.webhook import WebhookEventType
 from ...services import webhook_service
@@ -44,7 +44,7 @@ WEBHOOK_EVENT_DESCRIPTIONS = {
 @router.post("", response_model=WebhookResponse, status_code=status.HTTP_201_CREATED)
 def create_webhook(
     webhook_data: WebhookCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["hr", "admin"])),
     db: Session = Depends(get_db)
 ):
     if webhook_data.event_type not in WEBHOOK_EVENT_DESCRIPTIONS:
@@ -70,7 +70,7 @@ def create_webhook(
 @router.get("", response_model=List[WebhookResponse])
 def list_webhooks(
     event_type: str = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["hr", "admin"])),
     db: Session = Depends(get_db)
 ):
     if event_type and event_type not in WEBHOOK_EVENT_DESCRIPTIONS:
@@ -83,10 +83,22 @@ def list_webhooks(
     return records
 
 
+# Events that application code actually emits today. Others can be registered but
+# will not fire yet; `available` tells the UI so it does not promise otherwise.
+FIRING_EVENT_TYPES = {
+    "email_draft_created", "email_sent", "email_received",
+    "ticket_created", "ticket_resolved",
+}
+
+
 @router.get("/event-types", response_model=List[dict])
 def list_event_types():
     return [
-        {"event_type": event_type, "description": description}
+        {
+            "event_type": event_type,
+            "description": description,
+            "available": event_type in FIRING_EVENT_TYPES,
+        }
         for event_type, description in WEBHOOK_EVENT_DESCRIPTIONS.items()
     ]
 
@@ -94,7 +106,7 @@ def list_event_types():
 @router.get("/{webhook_id}", response_model=WebhookResponse)
 def get_webhook(
     webhook_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["hr", "admin"])),
     db: Session = Depends(get_db)
 ):
     record = webhook_service.get_webhook(db=db, webhook_id=webhook_id)
@@ -102,7 +114,7 @@ def get_webhook(
         raise HTTPException(status_code=404, detail="Webhook not found")
     
     if str(record["user_id"]) != str(current_user.id):
-        raise HTTPException(status_code=403, detail="Not authorized")
+        raise HTTPException(status_code=404, detail="Webhook not found")
     
     return record
 
@@ -111,7 +123,7 @@ def get_webhook(
 def update_webhook(
     webhook_id: UUID,
     webhook_data: WebhookUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["hr", "admin"])),
     db: Session = Depends(get_db)
 ):
     existing = webhook_service.get_webhook(db=db, webhook_id=webhook_id)
@@ -119,7 +131,7 @@ def update_webhook(
         raise HTTPException(status_code=404, detail="Webhook not found")
     
     if str(existing["user_id"]) != str(current_user.id):
-        raise HTTPException(status_code=403, detail="Not authorized")
+        raise HTTPException(status_code=404, detail="Webhook not found")
     
     if webhook_data.event_type and webhook_data.event_type not in WEBHOOK_EVENT_DESCRIPTIONS:
         raise HTTPException(
@@ -145,7 +157,7 @@ def update_webhook(
 @router.delete("/{webhook_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_webhook(
     webhook_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["hr", "admin"])),
     db: Session = Depends(get_db)
 ):
     existing = webhook_service.get_webhook(db=db, webhook_id=webhook_id)
@@ -153,7 +165,7 @@ def delete_webhook(
         raise HTTPException(status_code=404, detail="Webhook not found")
     
     if str(existing["user_id"]) != str(current_user.id):
-        raise HTTPException(status_code=403, detail="Not authorized")
+        raise HTTPException(status_code=404, detail="Webhook not found")
     
     webhook_service.delete_webhook(db=db, webhook_id=webhook_id)
 
@@ -161,8 +173,8 @@ def delete_webhook(
 @router.get("/{webhook_id}/deliveries", response_model=List[WebhookDeliveryResponse])
 def get_webhook_deliveries(
     webhook_id: UUID,
-    limit: int = 50,
-    current_user: User = Depends(get_current_user),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: User = Depends(require_roles(["hr", "admin"])),
     db: Session = Depends(get_db)
 ):
     existing = webhook_service.get_webhook(db=db, webhook_id=webhook_id)
@@ -170,7 +182,7 @@ def get_webhook_deliveries(
         raise HTTPException(status_code=404, detail="Webhook not found")
     
     if str(existing["user_id"]) != str(current_user.id):
-        raise HTTPException(status_code=403, detail="Not authorized")
+        raise HTTPException(status_code=404, detail="Webhook not found")
     
     records = webhook_service.get_delivery_history(db=db, webhook_id=webhook_id, limit=limit)
     return records

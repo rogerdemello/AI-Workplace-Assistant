@@ -1,3 +1,4 @@
+import { parseServerDate } from "@/lib/utils";
 import type { AuthSession } from "@/contexts/AuthContext";
 import type { Priority, Ticket, TicketStatus } from "@/lib/domain-types";
 
@@ -69,7 +70,7 @@ function compactText(value: string, maxChars: number): string {
 function toSlaRemainingHours(priority: Priority, slaDueAt?: string | null): number {
   const total = slaHoursByPriority[priority];
   if (!slaDueAt) return total;
-  const dueMs = Date.parse(slaDueAt);
+  const dueMs = parseServerDate(slaDueAt).getTime();
   if (Number.isNaN(dueMs)) return total;
   return Math.max(0, Math.ceil((dueMs - Date.now()) / (1000 * 60 * 60)));
 }

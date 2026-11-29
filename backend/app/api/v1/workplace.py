@@ -5,7 +5,7 @@ import base64
 import hashlib
 import hmac
 import logging
-from uuid import uuid4
+from typing import Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel
@@ -17,6 +17,7 @@ from ...database import get_db
 from ...models.user import User, UserRole, UserStatus
 from ...schemas.chat import MessageSender
 from ...services.chat import ChatService
+from ...services.chat.post_turn import run_post_turn_pipeline
 from ...services.realtime_bus import realtime_bus
 from ...services.smart_chat import get_smart_chat_service
 from xml.sax.saxutils import escape as xml_escape
@@ -93,43 +94,39 @@ def verify_whatsapp_webhook(
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid verify token")
 
 
-def _resolve_whatsapp_user(db: Session, from_number: str) -> User:
-    """Resolve the sender's MARK user.
+def _resolve_whatsapp_user(db: Session, from_number: str) -> Optional[User]:
+    """Resolve the sender's MARK user, or None when the number is unknown.
 
     Resolution order:
       1. Dynamic ``whatsapp_links`` table (per-user self-serve binding).
-      2. Static ``WHATSAPP_USER_MAP`` env var (legacy demo-mode mapping).
-      3. ``WHATSAPP_DEFAULT_USER_EMAIL`` fallback (auto-provisions a stub user).
+      2. Static ``WHATSAPP_USER_MAP`` env var (explicit operator mapping to an
+         EXISTING user).
 
-    Anyone who has linked their phone via the in-app flow takes precedence
-    over any env-var mapping for that number — env vars are sticky and prone
-    to drift, but a user's explicit binding is fresh.
+    There is deliberately no default-user fallback and no auto-provisioning: an
+    unrecognised number must never act as (or create) an employee account.
     """
     dynamic_user_id = find_user_by_phone(db, from_number)
     if dynamic_user_id is not None:
         user = db.query(User).filter(User.id == dynamic_user_id).first()
-        if user is not None:
+        if user is not None and user.status == UserStatus.active:
             return user
 
     normalized = normalize_whatsapp_sender(from_number or "")
     phone_map = parse_whatsapp_user_map(settings.WHATSAPP_USER_MAP)
-    mapped_email = phone_map.get(normalized) or settings.WHATSAPP_DEFAULT_USER_EMAIL.strip().lower()
+    mapped_email = (phone_map.get(normalized) or "").strip().lower()
+    if not mapped_email:
+        return None
     user = db.query(User).filter(User.email == mapped_email).first()
-    if user:
+    if user is not None and user.status == UserStatus.active:
         return user
-    user = User(
-        id=uuid4(),
-        email=mapped_email,
-        name="WhatsApp User",
-        employee_id=f"WSP-{uuid4().hex[:8].upper()}",
-        hashed_password=hash_password("demo123"),
-        role=UserRole.employee,
-        status=UserStatus.active,
-    )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-    return user
+    return None
+
+
+_UNLINKED_REPLY = (
+    "I don't recognise this number yet, so I can't act on your account. "
+    "Open MARK in the app, choose Link WhatsApp, and send me the MARK-XXXXXX code within "
+    f"{CODE_TTL_MINUTES} minutes."
+)
 
 
 @router.post("/whatsapp/webhook")
@@ -186,6 +183,11 @@ async def receive_whatsapp_message(
         )
 
     user = _resolve_whatsapp_user(db, From)
+    if user is None:
+        return Response(
+            content=f"<Response><Message>{xml_escape(_UNLINKED_REPLY)}</Message></Response>",
+            media_type="application/xml",
+        )
     chat_service = ChatService(db)
     conversation = get_or_resume_whatsapp_conversation(db, user.id, chat_service)
     smart_service = get_smart_chat_service(
@@ -194,10 +196,11 @@ async def receive_whatsapp_message(
         use_mock=False,
         conversation_id=conversation.id,
     )
+    smart_service.channel = "whatsapp"
     result = smart_service.process_message(incoming_text)
     reply = (result.get("response") or "I am here. How can I help?").strip()
 
-    chat_service.add_message(
+    user_msg = chat_service.add_message(
         conversation_id=conversation.id,
         message_text=f"[whatsapp] {incoming_text}",
         sender=MessageSender.user,
@@ -207,6 +210,16 @@ async def receive_whatsapp_message(
         conversation_id=conversation.id,
         message_text=reply,
         sender=MessageSender.bot,
+    )
+    # Same sentiment / wellbeing / mental-health pipeline as web chat.
+    run_post_turn_pipeline(
+        db,
+        user_id=user.id,
+        conversation_id=conversation.id,
+        user_message_id=getattr(user_msg, "id", None),
+        text=incoming_text,
+        result=result,
+        channel="whatsapp",
     )
 
     try:

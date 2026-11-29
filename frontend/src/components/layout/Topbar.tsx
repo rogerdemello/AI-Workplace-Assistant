@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useChat } from "@/contexts/ChatContext";
 import { getHrNotifications, markHrNotificationRead, type HrNotificationRow } from "@/lib/services";
 import { subscribeToSse } from "@/lib/api/client";
+import { MobileNav } from "./Sidebar";
 
 export function Topbar({ title, subtitle, action }: { title?: string; subtitle?: string; action?: React.ReactNode }) {
   const { session, logout } = useAuth();
@@ -106,7 +107,8 @@ export function Topbar({ title, subtitle, action }: { title?: string; subtitle?:
 
   return (
     <header className="sticky top-0 z-20 glass border-b border-border">
-      <div className="flex items-center gap-4 px-6 lg:px-10 h-16">
+      <div className="flex items-center gap-4 px-4 md:px-6 lg:px-10 h-16">
+        <MobileNav />
         <div className="min-w-0 flex-1">
           {title && <h1 className="text-base font-medium tracking-tight truncate">{title}</h1>}
           {subtitle && <p className="text-xs text-muted-foreground truncate">{subtitle}</p>}

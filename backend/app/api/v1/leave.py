@@ -188,6 +188,8 @@ def approve_leave(
         raise HTTPException(status_code=404, detail="Leave request not found")
     if not _can_review_leave(db, current_user, leave):
         raise HTTPException(status_code=403, detail="You cannot approve this leave request")
+    if leave.user_id == current_user.id:
+        raise HTTPException(status_code=403, detail="You cannot approve your own leave request")
 
     if leave.status != ModelLeaveStatus.pending:
         raise HTTPException(status_code=400, detail="Leave request is not pending")
@@ -229,6 +231,8 @@ def reject_leave(
         raise HTTPException(status_code=404, detail="Leave request not found")
     if not _can_review_leave(db, current_user, leave):
         raise HTTPException(status_code=403, detail="You cannot reject this leave request")
+    if leave.user_id == current_user.id:
+        raise HTTPException(status_code=403, detail="You cannot reject your own leave request")
 
     if leave.status != ModelLeaveStatus.pending:
         raise HTTPException(status_code=400, detail="Leave request is not pending")
@@ -270,6 +274,7 @@ def cancel_leave(
 
     leave.status = ModelLeaveStatus.rejected
     leave.review_comment = "Cancelled by employee"
+    leave.reviewed_at = utcnow_naive()
     db.commit()
     db.refresh(leave)
     try:

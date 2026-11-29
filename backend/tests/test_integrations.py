@@ -4,6 +4,18 @@ from fastapi import status
 from app.core.time import utcnow_naive
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _calendar_oauth_configured(monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "gid")
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_SECRET", "gsecret")
+    monkeypatch.setattr(settings, "MICROSOFT_CLIENT_ID", "mid")
+    monkeypatch.setattr(settings, "MICROSOFT_CLIENT_SECRET", "msecret")
+
+
 def test_google_auth_stores_oauth_state(client, auth_headers, test_user, db):
     from app.models.calendar_integration import CalendarIntegration
 
@@ -198,30 +210,26 @@ def test_list_integration_providers_includes_stub_connectors(client, auth_header
     assert "adp_payroll" in keys
 
 
-def test_hrms_sync_stub_runs_with_supported_provider(client, auth_headers):
+def test_hrms_sync_unconfigured_is_honest_501(client, hr_auth_headers):
     response = client.post(
         "/api/v1/integrations/hrms/sync",
-        headers=auth_headers,
+        headers=hr_auth_headers,
         json={"provider": "workday_hrms", "dry_run": True},
     )
-    assert response.status_code == status.HTTP_200_OK
-    payload = response.json()
-    assert payload["category"] == "hrms"
-    assert payload["dry_run"] is True
-    assert payload["records_seen"] >= 1
+    assert response.status_code == status.HTTP_501_NOT_IMPLEMENTED
 
 
-def test_payroll_sync_stub_rejects_unknown_provider(client, auth_headers):
+def test_payroll_sync_stub_rejects_unknown_provider(client, hr_auth_headers):
     response = client.post(
         "/api/v1/integrations/payroll/sync",
-        headers=auth_headers,
+        headers=hr_auth_headers,
         json={"provider": "unknown_payroll", "dry_run": True},
     )
     assert response.status_code == status.HTTP_400_BAD_REQUEST
     assert "unsupported payroll provider" in response.json()["detail"].lower()
 
 
-def test_hrms_sync_uses_live_path_when_provider_credentials_present(client, auth_headers, monkeypatch):
+def test_hrms_sync_uses_live_path_when_provider_credentials_present(client, hr_auth_headers, monkeypatch):
     from app.api.v1 import integrations as integrations_api
 
     monkeypatch.setenv("WORKDAY_BASE_URL", "https://workday.example.com")
@@ -245,7 +253,7 @@ def test_hrms_sync_uses_live_path_when_provider_credentials_present(client, auth
 
     response = client.post(
         "/api/v1/integrations/hrms/sync",
-        headers=auth_headers,
+        headers=hr_auth_headers,
         json={"provider": "workday_hrms", "dry_run": False},
     )
     assert response.status_code == status.HTTP_200_OK
@@ -255,7 +263,7 @@ def test_hrms_sync_uses_live_path_when_provider_credentials_present(client, auth
     assert payload["records_changed"] == 8
 
 
-def test_payroll_sync_uses_live_path_when_provider_credentials_present(client, auth_headers, monkeypatch):
+def test_payroll_sync_uses_live_path_when_provider_credentials_present(client, hr_auth_headers, monkeypatch):
     from app.api.v1 import integrations as integrations_api
 
     monkeypatch.setenv("ADP_BASE_URL", "https://adp.example.com")
@@ -279,7 +287,7 @@ def test_payroll_sync_uses_live_path_when_provider_credentials_present(client, a
 
     response = client.post(
         "/api/v1/integrations/payroll/sync",
-        headers=auth_headers,
+        headers=hr_auth_headers,
         json={"provider": "adp_payroll", "dry_run": False},
     )
     assert response.status_code == status.HTTP_200_OK

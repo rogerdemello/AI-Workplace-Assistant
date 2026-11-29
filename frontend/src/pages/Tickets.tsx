@@ -77,7 +77,7 @@ export default function Tickets() {
 
   const filtered = useMemo(() => viewModel.filter((t) => {
     if (status !== "all" && t.status !== status) return false;
-    if (priority !== "all" && t.priority !== priority) return false;
+    if (priority !== "all" && t.priority !== (priority === "critical" ? "urgent" : priority)) return false;
     if (q && !(t.title + t.summary + t.id).toLowerCase().includes(q.toLowerCase())) return false;
     return true;
   }), [viewModel, q, status, priority]);
@@ -126,7 +126,7 @@ export default function Tickets() {
             <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search tickets…" className="flex-1 bg-transparent text-sm outline-none" />
           </div>
           <Pills label="Status" value={status} onChange={setStatus} options={[["all","All"],["open","Open"],["in_progress","In progress"],["escalated","Escalated"],["resolved","Resolved"]]} />
-          <Pills label="Priority" value={priority} onChange={setPriority} options={[["all","All"],["critical","Critical"],["high","High"],["medium","Medium"],["low","Low"]]} />
+          <Pills label="Priority" value={priority} onChange={setPriority} options={[["all","All"],["urgent","Urgent"],["high","High"],["medium","Medium"],["low","Low"]]} />
           <button
             onClick={exportCsv}
             className="ml-auto text-xs px-3 h-8 rounded-md border border-border bg-card hover:bg-secondary transition-colors"

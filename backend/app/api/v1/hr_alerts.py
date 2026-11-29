@@ -52,7 +52,7 @@ def _store_from_wellbeing(db: Session) -> int:
 
 @router.get("", response_model=List[AlertOut])
 def list_alerts(
-    limit: int = Query(default=50, le=200),
+    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     _hr=Depends(require_roles(["hr", "admin"])),
 ):
@@ -84,7 +84,9 @@ def run_scan(
     except Exception as e:
         logger.exception("run-scan failed")
         db.rollback()
-        return {"ok": False, "error": str(e), "alerts_stored": 0}
+        from fastapi import HTTPException, status
+
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Wellbeing scan failed; see server logs")
 
 
 @router.patch("/{alert_id}/ack")
@@ -95,7 +97,13 @@ def acknowledge_alert(
 ):
     from uuid import UUID
 
-    row = db.query(HrAlert).filter(HrAlert.id == UUID(alert_id)).first()
+    try:
+        alert_uuid = UUID(alert_id)
+    except ValueError:
+        from fastapi import HTTPException, status
+
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="alert_id must be a UUID")
+    row = db.query(HrAlert).filter(HrAlert.id == alert_uuid).first()
     if not row:
         from fastapi import HTTPException, status
 

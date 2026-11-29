@@ -8,10 +8,12 @@ from functools import lru_cache
 
 
 def _env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
+    from ..config import live_setting
+
+    try:
+        return bool(live_setting(name))
+    except AttributeError:
         return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)

@@ -31,12 +31,16 @@ class LifeAssistantAgent:
     def maybe_handle(self, message: str) -> LifeAssistantResponse:
         text = (message or "").lower()
         if re.search(r"\b(weather|temperature|rain|forecast)\b", text):
-            city_match = re.search(r"\b(?:in|at)\s+([a-zA-Z\s]+)$", text)
-            city = city_match.group(1).strip().title() if city_match else "Nagpur"
+            city = self._extract_city(message or "")
+            if not city:
+                return LifeAssistantResponse(
+                    handled=True,
+                    reply="Which city should I check the weather for?",
+                )
             snapshot = asyncio.run(self.data_service.weather_for_city(city))
             if snapshot:
                 advice = (
-                    "Looks warm — maybe step out early for lunch."
+                    "Looks warm, maybe step out early for lunch."
                     if snapshot.temperature_c >= 34
                     else "Good weather for a short break walk later."
                 )
@@ -44,21 +48,20 @@ class LifeAssistantAgent:
                     handled=True,
                     reply=f"{snapshot.city}: {round(snapshot.temperature_c)}°C, {snapshot.condition}. {advice}",
                 )
-            fallback_advice = "Looks warm — maybe grab lunch indoors or step out early."
+            # Never invent a reading when the provider fails.
             return LifeAssistantResponse(
                 handled=True,
-                reply=f"{city}: 32°C, mixed conditions. {fallback_advice}",
+                reply=f"I couldn't fetch the weather for {city} right now. Please try again in a bit.",
             )
         if re.search(r"\b(restaurants?|food\s+near|nearby\s+(?:food|restaurants?)|where\s+can\s+i\s+eat|places\s+to\s+eat|good\s+lunch\s+spots?|lunch\s+spots?)\b", text):
             preference = self._resolve_food_preference(text)
+            self._store_food_preferences(preference=preference, budget_hint=self._extract_budget_hint(text))
             suggestions = asyncio.run(self.data_service.nearby_restaurants(query=text, preference=preference))
             if suggestions:
                 top = suggestions[:3]
                 formatted = "; ".join(
                     [f"{s.name} ({s.cuisine}, {s.distance_km:.1f} km, {s.rating:.1f}★)" for s in top]
                 )
-                budget_hint = self._extract_budget_hint(text)
-                self._store_food_preferences(preference=preference, budget_hint=budget_hint)
                 return LifeAssistantResponse(
                     handled=True,
                     reply=f"Here are good nearby options: {formatted}. Want budget-friendly picks only?",
@@ -66,17 +69,44 @@ class LifeAssistantAgent:
             return LifeAssistantResponse(
                 handled=True,
                 reply=(
-                    "I can suggest nearby food options. "
-                    "Do you prefer veg/non-veg and what budget range?"
+                    "Nearby restaurant search isn't set up for your workplace yet, so I can't "
+                    "recommend specific places."
                 ),
             )
         if re.search(r"\b(lunch menu|cafeteria|canteen)\b", text):
             menu = self.data_service.lunch_menu()
+            if not menu:
+                return LifeAssistantResponse(
+                    handled=True,
+                    reply="The cafeteria menu isn't available to me right now. Please check the cafeteria notice board or ask Facilities.",
+                )
             return LifeAssistantResponse(
                 handled=True,
                 reply=f"Today's lunch menu: {', '.join(menu[:5])}. Want me to suggest lighter options?",
             )
         return LifeAssistantResponse(handled=False, reply="")
+
+    _TRAILING_TIME_WORDS = re.compile(
+        r"\s+(?:today|tonight|tomorrow|now|right now|currently|this (?:week|weekend|morning|evening|afternoon)|please)$",
+        re.IGNORECASE,
+    )
+
+    def _extract_city(self, message: str) -> str:
+        """City after "in/at/for", tolerating trailing punctuation and time words.
+
+        Returns "" when the message names no city; the caller asks instead of
+        silently picking one.
+        """
+        from ...config import settings
+
+        m = re.search(r"\b(?:in|at|for)\s+([A-Za-z][A-Za-z .'-]{1,40}?)\s*[?.!,]*\s*$", message.strip())
+        if m:
+            city = m.group(1).strip()
+            for _ in range(2):
+                city = self._TRAILING_TIME_WORDS.sub("", city).strip()
+            if city and city.lower() not in {"the office", "office", "general", "my area", "here"}:
+                return city.title()
+        return (getattr(settings, "LIFE_DEFAULT_CITY", "") or "").strip()
 
     def _resolve_food_preference(self, text: str) -> str:
         if "veg" in text or "vegetarian" in text:

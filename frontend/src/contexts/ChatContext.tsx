@@ -13,7 +13,7 @@ import { mapFlowMetadataToControl } from "@/lib/flow-metadata-ui";
 import { loadChatSnapshot, saveChatSnapshot } from "@/lib/chat-session-storage";
 import { logMyMood } from "@/lib/api/portal";
 import { subscribeToSse } from "@/lib/api/client";
-import type { ChatRecord, ControlState, FlowMetadata, MemoryCard } from "@/types/chat";
+import type { AdvisorInfo, ChatRecord, ControlState, FlowMetadata, MemoryCard } from "@/types/chat";
 
 export type MoodChoice = { emoji: "🙂" | "😐" | "😟" | "😔"; score: number; label: string };
 
@@ -149,6 +149,14 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     return {
       set: (text: string) => {
         setMessages((current) => current.map((item) => (item.id === id ? { ...item, text } : item)));
+      },
+      setAdvisor: (advisor?: AdvisorInfo) => {
+        if (!advisor) return;
+        setMessages((current) => current.map((item) => (item.id === id ? { ...item, advisor } : item)));
+      },
+      setLanguage: (language?: string) => {
+        if (!language) return;
+        setMessages((current) => current.map((item) => (item.id === id ? { ...item, language } : item)));
       },
     };
   }, []);
@@ -367,6 +375,8 @@ export function ChatProvider({ children }: { children: ReactNode }) {
 
         if (reply?.reply) {
           streamTarget.set(reply.reply);
+          streamTarget.setAdvisor(reply.state.advisor);
+          streamTarget.setLanguage(reply.state.language);
 
           const cid = reply.state.conversationId ?? conversationId;
           setConversationId(cid ?? null);

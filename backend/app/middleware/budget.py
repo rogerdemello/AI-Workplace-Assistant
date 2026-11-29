@@ -1,3 +1,4 @@
+from ..config import live_setting
 from fastapi import Request, HTTPException
 from fastapi.responses import JSONResponse
 from typing import Dict, Optional, Union, Any
@@ -17,12 +18,12 @@ class BudgetTracker:
     """Tracks monthly AI usage per user to enforce budget limits."""
     
     def __init__(self):
-        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
+        redis_url = live_setting("REDIS_URL")
         self.redis_client: RedisClient = None
         self._memory_store: Dict[str, Dict[str, Any]] = {}
         
         # Monthly budget configuration
-        self.monthly_budget = int(os.getenv("MONTHLY_AI_BUDGET", "1000"))  # Default 1000 AI calls/month
+        self.monthly_budget = int(live_setting("MONTHLY_AI_BUDGET"))  # Default 1000 AI calls/month
         self.warning_threshold = 0.8  # Warn at 80% usage
         
         try:
@@ -180,10 +181,8 @@ async def budget_middleware(request: Request, call_next):
         return await call_next(request)
     
     # Extract user_id from request state
-    user_id = getattr(request.state, "user_id", None)
-    if not user_id:
-        # Use device_id or IP as fallback for unauthenticated requests
-        user_id = getattr(request.state, "device_id", request.client.host if request.client else "anonymous")
+    from ..core.client_identity import request_identity
+    user_id = request_identity(request)
     
     # Check budget
     within_budget, warning_issued, usage, limit = budget_tracker.check_budget(user_id)

@@ -9,7 +9,8 @@ import logging
 import re
 
 from ..config import settings
-from ..ai_client import get_ai_client, AzureOpenAIClient, MockAzureOpenAIClient
+from ..ai_client import get_ai_client, AzureOpenAIClient, MockAzureOpenAIClient, is_live
+from ..ai_client.json_utils import parse_json_object
 from .chat.state_machine import first_missing_leave_slot, infer_leave_patch_from_text
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,13 @@ logger = logging.getLogger(__name__)
 
 def _fast_chat_enabled() -> bool:
     return bool(settings.FAST_CHAT_MODE)
+
+
+def _model_fill_allowed() -> bool:
+    """The model may fill slot gaps only when a real model is configured and the
+    deployment has not opted into latency mode. Heuristics always run first, so
+    flows complete without any model (mock mode, outages, FAST_CHAT_MODE)."""
+    return is_live() and not _fast_chat_enabled()
 
 
 _ISO_DATE = re.compile(
@@ -80,13 +88,13 @@ def _heuristic_leave_entities(
 
     low = text.lower()
     matched_type: Optional[str] = None
-    if re.search(r"\b(sick|ill|medical)\b", low):
+    if re.search(r"\b(sick|ill|medical|unwell|fever|flu)\b", low):
         matched_type = "sick"
     elif re.search(r"\b(wfh|work from home|working from home|remote)\b", low):
         matched_type = "work from home"
-    elif re.search(r"\b(unpaid|personal|bereavement|parental)\b", low):
+    elif re.search(r"\b(unpaid|personal|bereavement|parental|maternity|paternity|marriage)\b", low):
         matched_type = "personal"
-    elif re.search(r"\b(paid|pto|annual|vacation|holiday|time off)\b", low):
+    elif re.search(r"\b(paid|pto|annual|vacation|holiday|time off|casual|earned|privilege|comp[- ]?off|compensatory|cl|el)\b", low):
         matched_type = "vacation"
 
     # The slot the flow is actually waiting on, based on already-collected data.
@@ -98,6 +106,19 @@ def _heuristic_leave_entities(
     # captured and the flow loops re-asking for it.
     if matched_type and pending_slot != "reason":
         out["leave_type"] = matched_type
+
+    # The flow is waiting on the leave type and the answer is a short free-text label
+    # we do not recognise ("privilege leave", "special"): take it; it normalises to
+    # the default paid type downstream instead of looping on the question.
+    if (
+        pending_slot == "leave_type"
+        and out["leave_type"] is None
+        and out["start_date"] is None
+        and out["end_date"] is None
+        and 0 < len(text.split()) <= 4
+        and not re.match(r"^(yes|no|yeah|yep|nope|ok|okay|sure)\b", low)
+    ):
+        out["leave_type"] = re.sub(r"\bleave\b", "", low).strip() or "vacation"
 
     looks_like_date_only = len(dates) == 1 and bool(re.fullmatch(r"\s*" + re.escape(dates[0]) + r"\s*", text))
     if (
@@ -265,13 +286,59 @@ class EntityExtractor:
     def __init__(self, use_mock: bool = False):
         self.ai_client = get_ai_client(use_mock=use_mock)
     
-    def extract_ticket_entities(self, message: str) -> Dict[str, Optional[str]]:
+    _NO_PERSON_RE = re.compile(
+        r"^(?:no one|nobody|none|n/?a|not (?:about )?(?:a|any) (?:person|one|specific)|no(?:t)? specific|"
+        r"no specific (?:person|one)|nobody in particular|no one in particular|it'?s (?:a )?(?:general|policy|process)"
+        r"(?: issue| matter)?|not a person|nope)\W*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _heuristic_ticket_entities(
+        cls, message: str, last_question: Optional[str] = None
+    ) -> Dict[str, Optional[str]]:
+        """Model-free slots for the ticket flow: the answer to the question just asked."""
+        out: Dict[str, Optional[str]] = {
+            "department": None, "issue": None, "severity": None, "anonymous": None,
+            "against": None, "timeline": None, "details": None,
+        }
+        text = (message or "").strip()
+        if not text:
+            return out
+        if last_question == "against":
+            if cls._NO_PERSON_RE.match(text):
+                out["against"] = "No specific person"
+            elif len(text.split()) <= 6:
+                cleaned = text
+                for _ in range(3):
+                    cleaned = re.sub(
+                        r"^(?:it(?:'s| is| was)|its|this is|about|against|he(?:'s| is)|she(?:'s| is)|they(?:'re| are)|"
+                        r"my|the|mr\.?|ms\.?|mrs\.?)\s+",
+                        "", cleaned, flags=re.IGNORECASE,
+                    )
+                cleaned = cleaned.strip(" .!")
+                if len(cleaned) >= 2:
+                    out["against"] = cleaned
+            else:
+                # A long answer to "who is it about?" is background, not a name.
+                out["details"] = text
+        return out
+
+    def extract_ticket_entities(
+        self, message: str, last_question: Optional[str] = None
+    ) -> Dict[str, Optional[str]]:
         """
         Extract ticket-related entities from user message.
-        
+
+        Heuristics answer the question the flow just asked; the model only runs
+        when one is configured and the heuristics found nothing.
+
         Returns:
-            Dict with keys: department, issue, severity, anonymous
+            Dict with keys: department, issue, severity, anonymous, against, timeline, details
         """
+        quick = self._heuristic_ticket_entities(message, last_question)
+        if any(v is not None for v in quick.values()) or not _model_fill_allowed():
+            return quick
         prompt = f"""Extract ticket information from this message.
 
 Message: "{message}"
@@ -301,7 +368,7 @@ Return ONLY the JSON, no other text."""
             
             content = response["choices"][0]["message"]["content"]
             
-            result = json.loads(content.strip())
+            result = (parse_json_object(content) or {})
             
             return {
                 "department": result.get("department"),
@@ -335,10 +402,9 @@ Return ONLY the JSON, no other text."""
         Returns:
             Dict with keys: leave_type, start_date, end_date, reason
         """
-        if _fast_chat_enabled():
-            quick = _heuristic_leave_entities(message, current_data)
-            if any(v is not None for v in quick.values()):
-                return quick
+        quick = _heuristic_leave_entities(message, current_data)
+        if any(v is not None for v in quick.values()) or not _model_fill_allowed():
+            return quick
 
         prompt = f"""Extract leave request information from this message.
 
@@ -366,7 +432,7 @@ Return ONLY the JSON, no other text."""
             
             content = response["choices"][0]["message"]["content"]
             
-            result = json.loads(content.strip())
+            result = (parse_json_object(content) or {})
             
             return {
                 "leave_type": result.get("leave_type"),
@@ -403,7 +469,7 @@ Return ONLY the JSON, no other text."""
         heuristic = _heuristic_request_entities(
             flow_name, message, current_data, last_question
         )
-        if _fast_chat_enabled() and any(v is not None for v in heuristic.values()):
+        if any(v is not None for v in heuristic.values()) or not _model_fill_allowed():
             return heuristic
 
         prompt = f"""Extract {flow_name.replace('_', ' ')} details from this message.
@@ -427,7 +493,7 @@ Return ONLY the JSON, no other text."""
                 max_tokens=200,
             )
             content = response["choices"][0]["message"]["content"]
-            result = json.loads(content.strip())
+            result = parse_json_object(content) or {}
         except Exception as e:
             logger.warning(f"Request entity extraction failed for {flow_name}: {e}")
             return heuristic
@@ -471,7 +537,7 @@ Return ONLY the JSON, no other text."""
             )
             
             content = response["choices"][0]["message"]["content"]
-            result = json.loads(content.strip())
+            result = (parse_json_object(content) or {})
             
             return {field: result.get(field) for field in fields}
         except Exception as e:

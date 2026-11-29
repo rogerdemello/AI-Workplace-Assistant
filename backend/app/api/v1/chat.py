@@ -44,6 +44,7 @@ from ...services.mark_proactive import get_mark_proactive_service
 from ...services.proactive_opening import build_proactive_chat_opening
 from ...services.smart_chat import get_smart_chat_service
 from ...services.sentiment import SentimentService
+from ...services.safety.crisis import CRISIS_INTENT, detect_crisis, raise_crisis_alert
 from ...services.sentiment_pipeline import SentimentPipelineService
 from ...services.mental_health import check_and_alert_mental_health
 from ...services.hr_personality import detect_conversation_mode
@@ -54,8 +55,20 @@ import os
 import time
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+
+def _localized_error(key: str, db, user, text: str) -> str:
+    """Fixed error text in the user's language (preference, else detected from the message)."""
+    try:
+        from ...services.chat.i18n_catalog import t
+        from ...services.chat.language import get_language_preference, resolve_language
+
+        pref = get_language_preference(db, user.id)
+        return t(key, resolve_language(text or "", preference=pref).reply_language)
+    except Exception:
+        return "Please try again in a moment."
 logger = logging.getLogger(__name__)
-CHAT_STREAM_TIMEOUT_MS = max(3000, int(os.getenv("CHAT_STREAM_TIMEOUT_MS", "12000")))
+CHAT_STREAM_TIMEOUT_MS = max(3000, int(settings.CHAT_STREAM_TIMEOUT_MS))
 
 
 def _should_persist_sentiment_pipeline(_intelligence_snapshot: Optional[dict[str, Any]]) -> bool:
@@ -131,6 +144,9 @@ class UnifiedChatResponse(BaseModel):
     active_flow: Optional[str] = None
     last_intent: Optional[str] = None
     completed: bool = False
+    advisor: Optional[dict] = None
+    persona: Optional[str] = None
+    language: Optional[str] = None
 
 
 @router.post("/message", response_model=UnifiedChatResponse)
@@ -187,7 +203,7 @@ def unified_chat_message(
         logger.error(f"SmartChatService error: {exc}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Mark is having a moment. Please try again shortly.",
+            detail=_localized_error("error_generic", db, current_user, request.message),
         )
 
     try:
@@ -203,6 +219,9 @@ def unified_chat_message(
         sentiment_label = str(intel.get("label", sentiment_label))
         s0 = int(intel.get("score_0_100", 50))
         sentiment_score = max(-1.0, min(1.0, (s0 - 50) / 50.0))
+    if result.get("crisis"):
+        # A crisis turn is never scored by a model snapshot or lexicon: it is negative.
+        sentiment_label, sentiment_score, intel = "negative", -1.0, None
 
     # ── Step 9: persist both messages (single commit) ─────────────────────
     try:
@@ -313,6 +332,9 @@ def unified_chat_message(
         active_flow=result.get("context", {}).get("active_flow"),
         last_intent=result.get("intent"),
         completed=smart_service.flow_context.get("state_contract", {}).get("completed", False),
+        advisor=result.get("advisor"),
+        persona=result.get("persona"),
+        language=result.get("language"),
     )
 
 
@@ -350,6 +372,9 @@ def _memory_cards_for_user(db: Session, user_id: UUID, limit: int = 3) -> List[M
         cards: List[MemoryCardResponse] = []
         for item in stored:
             tags = [str(tag) for tag in (item.tags or []) if str(tag).strip()][:4]
+            # Crisis conversations are never echoed back as UI cards.
+            if any("crisis" in t.lower() for t in tags) or "crisis" in (item.summary or "").lower()[:40]:
+                continue
             primary = tags[0].replace("_", " ").title() if tags else "Recent"
             cards.append(
                 MemoryCardResponse(
@@ -380,7 +405,7 @@ def _memory_cards_for_user(db: Session, user_id: UUID, limit: int = 3) -> List[M
     seen_keys: set[str] = set()
     for intent, message_text, created_at in recent_messages:
         intent_key = (intent or "general_query").strip().lower()
-        if intent_key in seen_keys:
+        if intent_key in seen_keys or "crisis" in intent_key:
             continue
 
         snippet = (message_text or "").strip()
@@ -430,6 +455,30 @@ def _defer_chat_nonblocking_side_effects(
         # reply path. The user_message was already committed by the request.
         if pipeline_message_id is not None:
             started = time.monotonic()
+            snapshot: Optional[dict[str, Any]] = None
+            try:
+                # Off the reply path the hybrid (LLM + lexicon) classifier is affordable;
+                # when a real model is configured it replaces the synchronous lexicon tag.
+                from ...ai_client import is_live
+
+                if (
+                    settings.SENTIMENT_HYBRID_ENABLED
+                    and is_live()
+                    and not detect_crisis(message_text)
+                ):
+                    hybrid = SentimentService(db).analyze(message_text)
+                    if hybrid.get("source") in {"hybrid", "llm"}:
+                        sentiment_label = str(hybrid["sentiment"])
+                        sentiment_score = float(hybrid["score"])
+                        snapshot = {
+                            "score_0_100": int(round((sentiment_score + 1.0) * 50.0)),
+                            "label": sentiment_label,
+                            "emotion": "neutral",
+                            "topic": None,
+                            "analysis_source": str(hybrid["source"]),
+                        }
+            except Exception:
+                logger.warning("Deferred hybrid sentiment skipped", exc_info=True)
             try:
                 SentimentPipelineService(db).process_message(
                     employee_id=employee_id,
@@ -437,6 +486,7 @@ def _defer_chat_nonblocking_side_effects(
                     message_text=message_text,
                     sentiment_label=sentiment_label,
                     sentiment_score=float(sentiment_score or 0.0),
+                    intelligence_snapshot=snapshot,
                     conversation_id=conversation_id,
                 )
                 metrics.increment(
@@ -585,6 +635,8 @@ def add_message(
             sentiment_label = str(intelligence_snapshot.get("label", sentiment_label or "neutral"))
             s0 = int(intelligence_snapshot.get("score_0_100", 50))
             sentiment_score = max(-1.0, min(1.0, (s0 - 50) / 50.0))
+        if detect_crisis(message.message_text):
+            sentiment_label, sentiment_score, intelligence_snapshot = "negative", -1.0, None
 
     msg = service.add_message(
         conversation_id=conversation_id,
@@ -594,6 +646,8 @@ def add_message(
     )
 
     if message.sender == MessageSender.user:
+        if detect_crisis(message.message_text):
+            raise_crisis_alert(db, current_user.id, channel="chat")
         if _should_persist_sentiment_pipeline(intelligence_snapshot):
             _run_sentiment_pipeline_for_user_message(
                 db,
@@ -664,6 +718,9 @@ def respond_to_message(
         active_flow=result.get("context", {}).get("active_flow"),
         last_intent=result.get("intent"),
         completed=smart_service.flow_context.get("state_contract", {}).get("completed", False),
+        advisor=result.get("advisor"),
+        persona=result.get("persona"),
+        language=result.get("language"),
     )
 
 
@@ -703,6 +760,8 @@ def _process_conversation_message(
             sentiment_label = str(intel.get("label", sentiment_label))
             s0 = int(intel.get("score_0_100", 50))
             sentiment_score = max(-1.0, min(1.0, (s0 - 50) / 50.0))
+        if result.get("crisis"):
+            sentiment_label, sentiment_score, intel = "negative", -1.0, None
 
         chat_svc = ChatService(db)
         user_message, _bot = chat_svc.add_user_and_bot_message_pair(
@@ -767,7 +826,7 @@ def _process_conversation_message(
         logger.error(f"Error processing message: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="I'm having trouble responding right now. Please try again in a moment.",
+            detail=_localized_error("error_respond", db, current_user, message),
         )
 
 
@@ -798,14 +857,45 @@ def stream_respond_to_message(
     strong = smart_service._detect_strong_intent(request.message)
     if strong:
         intent = strong
+    # Safety gate: self-harm language is answered by the orchestrator's fixed
+    # crisis path (never streamed from the model).
+    if detect_crisis(request.message):
+        intent = CRISIS_INTENT
 
     def _event(event_type: str, payload: dict) -> str:
         return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
 
     streamable_non_flow_intents = {"general_query", "help_request", "email_draft", "policy_query", "benefits_question"}
-    has_active_flow = bool(smart_service.current_flow)
+    has_active_flow = bool(smart_service.current_flow) or bool(
+        smart_service.flow_context.get(smart_service.HR_HANDOFF_KEY)
+    )
 
-    if intent not in streamable_non_flow_intents or has_active_flow:
+    # Turns the orchestrator must answer (deterministic data/IT/weather handlers) are not
+    # streamed from the model, so the stream path behaves like /message.
+    import re as _re
+
+    from ...services.advisors import ADVISORS, route_advisor
+    from ...services.advisors.handlers import DATA_HANDLERS
+
+    advisor_decision = route_advisor(request.message, intent)
+    life_hit = bool(settings.ENABLE_LIFE_ASSISTANT) and bool(
+        _re.search(r"\b(weather|temperature|rain|forecast|restaurants?|cafeteria|canteen|lunch menu)\b", request.message, _re.IGNORECASE)
+    )
+    needs_orchestrator = intent == "general_query" and (advisor_decision.advisor in DATA_HANDLERS or life_hit)
+
+    # Non-English turns go through the orchestrator: it normalises the message for intent
+    # routing and localises fixed replies, which the raw token stream cannot do.
+    from ...services.chat.language import get_language_preference, resolve_language
+
+    stream_lang = resolve_language(
+        request.message,
+        preference=get_language_preference(db, current_user.id),
+        previous=smart_service.flow_context.get("_lang"),
+    )
+    if stream_lang.message_language != "en" or stream_lang.reply_language != "en":
+        needs_orchestrator = True
+
+    if intent not in streamable_non_flow_intents or has_active_flow or needs_orchestrator:
         result, processed_service = _process_conversation_message(
             db=db,
             current_user=current_user,
@@ -823,6 +913,9 @@ def stream_respond_to_message(
             "active_flow": result.get("context", {}).get("active_flow"),
             "last_intent": result.get("intent"),
             "completed": processed_service.flow_context.get("state_contract", {}).get("completed", False),
+            "advisor": result.get("advisor"),
+            "persona": result.get("persona"),
+            "language": result.get("language"),
         }
 
         def event_stream_flow():
@@ -853,6 +946,8 @@ def stream_respond_to_message(
             sentiment_score = max(-1.0, min(1.0, (s0 - 50) / 50.0))
 
     mode = detect_conversation_mode(request.message, sentiment)
+
+    smart_service._advisor_hint = ADVISORS[advisor_decision.advisor].prompt_hint
 
     def event_stream_general():
         yield _event("meta", {"conversation_id": str(conversation_id)})
@@ -902,13 +997,21 @@ def stream_respond_to_message(
             accumulated = buffered
             yield _event("token", {"text": accumulated})
 
+        from ...services.safety.redact import sanitize_model_output
+
+        is_policy_turn = intent in {"policy_query", "benefits_question"}
+        if not is_policy_turn:
+            accumulated = sanitize_model_output(accumulated)
         final_response = smart_service._finalize_response(
             accumulated,
             intent=intent,
             sentiment=sentiment,
             mode=mode,
             source_message=request.message,
+            free_chat=not is_policy_turn,
         )
+        if is_policy_turn:
+            smart_service._save_flow_state()  # persists a pending HR hand-off offer
 
         chat_stream = ChatService(db)
         user_msg, _bot_stream = chat_stream.add_user_and_bot_message_pair(
@@ -950,6 +1053,9 @@ def stream_respond_to_message(
                 "active_flow": None,
                 "last_intent": intent,
                 "completed": False,
+                "advisor": advisor_decision.to_dict(),
+                "persona": advisor_decision.persona,
+                "language": stream_lang.reply_language,
             },
         )
 

@@ -3,6 +3,7 @@ import { AppLayout } from "@/components/layout/AppLayout";
 import { deleteRagDocument, listRagDocuments, setRagDocumentActive, uploadRagDocument, type RagDocumentRow } from "@/lib/services";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { parseServerDate } from "@/lib/utils";
 
 export default function KnowledgeBase() {
   const [documents, setDocuments] = useState<RagDocumentRow[]>([]);
@@ -42,7 +43,7 @@ export default function KnowledgeBase() {
             <input
               ref={fileRef}
               type="file"
-              accept=".pdf,.docx"
+              accept=".pdf,.docx,.txt,.md"
               className="hidden"
               onChange={(event) => {
                 const file = event.target.files?.[0];
@@ -73,7 +74,7 @@ export default function KnowledgeBase() {
                     <div className="text-sm font-medium truncate">{doc.title}</div>
                     <FreshnessBadge updatedAt={doc.updated_at || doc.created_at} />
                   </div>
-                  <div className="text-xs text-muted-foreground">{new Date(doc.created_at).toLocaleString()}</div>
+                  <div className="text-xs text-muted-foreground">{parseServerDate(doc.created_at).toLocaleString()}</div>
                 </div>
                 <div className="text-sm">{doc.chunks_count}</div>
                 <button
@@ -131,7 +132,7 @@ const FRESHNESS_WARN_DAYS = 365;
 
 function FreshnessBadge({ updatedAt }: { updatedAt: string | null }) {
   if (!updatedAt) return null;
-  const ts = Date.parse(updatedAt);
+  const ts = parseServerDate(updatedAt).getTime();
   if (Number.isNaN(ts)) return null;
   const ageDays = (Date.now() - ts) / 86_400_000;
   if (ageDays < FRESHNESS_WARN_DAYS) return null;

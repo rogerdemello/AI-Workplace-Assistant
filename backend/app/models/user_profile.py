@@ -20,3 +20,9 @@ class UserProfile(Base):
     updated_at = Column(DateTime, default=utcnow_naive, onupdate=utcnow_naive)
     
     user = relationship("User", back_populates="profile")
+
+    @property
+    def language_preference(self) -> str:
+        """Preferred chat language code, or "auto" (stored in ``preferences["language"]``)."""
+        value = str((self.preferences or {}).get("language") or "").strip().lower()
+        return value or "auto"

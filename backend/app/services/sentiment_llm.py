@@ -28,15 +28,10 @@ def _balanced_json_fragment(text: str) -> Optional[str]:
 
 
 def azure_credentials_usable() -> bool:
-    key = (settings.AZURE_OPENAI_API_KEY or "").strip()
-    ep = (settings.AZURE_OPENAI_ENDPOINT or "").strip()
-    if not key or not ep:
-        return False
-    if key.lower() in ("mock-key", "your-azure-openai-api-key"):
-        return False
-    if "mock.openai.azure.com" in ep.lower():
-        return False
-    return True
+    """Kept for compatibility; the single definition of "live model" is ai_client.is_live()."""
+    from ..ai_client import is_live
+
+    return is_live()
 
 
 def _parse_llm_sentiment_json(raw: str) -> Optional[Dict[str, Any]]:
@@ -94,18 +89,10 @@ def analyze_sentiment_with_llm(text: str) -> Optional[Dict[str, Any]]:
         trimmed = trimmed[:max_chars]
 
     try:
-        from ..ai_client.client import AzureOpenAIClient
-    except ImportError:
-        return None
+        from ..ai_client import get_ai_client
 
-    try:
-        client = AzureOpenAIClient(
-            api_key=settings.AZURE_OPENAI_API_KEY,
-            endpoint=settings.AZURE_OPENAI_ENDPOINT,
-            deployment=settings.AZURE_OPENAI_DEPLOYMENT,
-            api_version=settings.AZURE_OPENAI_API_VERSION,
-        )
-    except ValueError:
+        client = get_ai_client()
+    except Exception:
         return None
 
     system = (

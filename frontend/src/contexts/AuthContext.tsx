@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { MARK_AUTH_INVALID_EVENT, verifyStoredCredentialOnce } from "@/lib/chat-api";
 
-export type UserRole = "employee" | "hr" | "manager";
+export type UserRole = "employee" | "hr" | "manager" | "admin";
 
 export interface AuthSession {
   email: string;

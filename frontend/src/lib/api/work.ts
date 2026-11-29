@@ -1,5 +1,4 @@
-import type { Survey, Ticket } from "@/lib/domain-types";
-import type { UserRole } from "@/contexts/AuthContext";
+import type { Ticket } from "@/lib/domain-types";
 import { loadLocalTickets, mapBackendTicketToDashboardTicket, mergeTickets, type BackendTicketPayload } from "@/lib/ticket-store";
 import { getJson, patchJson, postJson, readStoredSession } from "@/lib/api/client";
 
@@ -164,61 +163,14 @@ export async function getTicket(id: string): Promise<Ticket | undefined> {
   return tickets.find((ticket) => ticket.id === id);
 }
 
-export async function getSurveys(): Promise<Survey[]> {
-  const session = readStoredSession();
-  const role = session?.role as UserRole | undefined;
-  const path = role === "hr" ? "/api/v1/surveys/hr-summary" : "/api/v1/surveys";
-  const rows = await getJson<Array<Record<string, unknown>>>(path);
-  if (!rows) return [];
-
-  return rows.map((row) => {
-    const invited = Number(row.invited ?? 0);
-    const responses = Number(row.responses ?? 0);
-    const sentimentRaw = String(row.sentiment ?? "neutral").toLowerCase();
-    const sentiment: Survey["sentiment"] =
-      sentimentRaw === "positive" || sentimentRaw === "watch" || sentimentRaw === "at_risk" ? sentimentRaw : "neutral";
-    const statusRaw = String(row.status ?? (row.is_active ? "live" : "closed")).toLowerCase();
-    const status: Survey["status"] =
-      statusRaw === "draft" || statusRaw === "closed" || statusRaw === "live" ? statusRaw : "live";
-    return {
-      id: String(row.id ?? ""),
-      title: String(row.title ?? "Untitled survey"),
-      audience: String(row.audience ?? "All employees"),
-      responses,
-      invited: invited || 1,
-      sentiment,
-      status,
-      closedAt: row.closed_at ? String(row.closed_at) : undefined,
-    };
-  });
-}
-
-export async function createSurvey(input: {
-  title: string;
-  description?: string;
-  allow_anonymous?: boolean;
-  questions?: Array<Record<string, unknown>>;
-}): Promise<boolean> {
-  const row = await postJson<Record<string, unknown>>("/api/v1/surveys", {
-    title: input.title,
-    description: input.description ?? "Pulse survey created from MARK Admin UI.",
-    allow_anonymous: Boolean(input.allow_anonymous),
-    questions:
-      input.questions ??
-      [
-        { id: "q1", type: "rating", question: "How are you feeling this week (0-10)?", required: true },
-        { id: "q2", type: "text", question: "What would improve your week?", required: false },
-      ],
-  });
-  return Boolean(row);
-}
-
 export interface SurveyQuestionDetail {
   id: string;
   type: string;
   question: string;
   options?: string[];
   required?: boolean;
+  min?: number;
+  max?: number;
 }
 
 export interface SurveyDetail {
@@ -246,6 +198,8 @@ export async function getSurveyDetail(surveyId: string): Promise<SurveyDetail | 
       question: String(q.question ?? ""),
       options: Array.isArray(q.options) ? q.options.map(String) : undefined,
       required: q.required != null ? Boolean(q.required) : true,
+      min: typeof q.min === "number" ? q.min : undefined,
+      max: typeof q.max === "number" ? q.max : undefined,
     })),
   };
 }

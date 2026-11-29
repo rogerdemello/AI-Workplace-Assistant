@@ -4,6 +4,9 @@ import { Home, Ticket, Users, BarChart3, Mail, Shield, MessageSquare, Sparkles, 
 import { cn } from "@/lib/utils";
 import { useAuth, type UserRole } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Menu } from "lucide-react";
+import { useState } from "react";
 
 type NavItem = { to: string; icon: typeof Home; label: string; roles?: UserRole[] };
 
@@ -20,10 +23,10 @@ const sections: { label: string; items: NavItem[] }[] = [
     label: "People Ops",
     items: [
       { to: "/dashboard", icon: BarChart3, label: "Pulse", roles: ["hr"] },
-      { to: "/tickets", icon: Ticket, label: "Tickets" },
+      { to: "/tickets", icon: Ticket, label: "Tickets", roles: ["hr", "manager"] },
       { to: "/requests", icon: ClipboardList, label: "Requests" },
       { to: "/employees", icon: Users, label: "Employees", roles: ["hr"] },
-      { to: "/manager", icon: Briefcase, label: "Manager" },
+      { to: "/manager", icon: Briefcase, label: "Manager", roles: ["manager"] },
       { to: "/surveys", icon: Sparkles, label: "Surveys" },
     ],
   },
@@ -124,5 +127,72 @@ export function Sidebar() {
         </Button>
       </div>
     </aside>
+  );
+}
+
+/** Navigation for viewports below `md`, where the sidebar is hidden. */
+export function MobileNav() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { session, logout } = useAuth();
+  const [open, setOpen] = useState(false);
+
+  const visibleSections = sections
+    .map((section) => ({
+      ...section,
+      items: section.items.filter((item) => !item.roles?.length || (session?.role && item.roles.includes(session.role))),
+    }))
+    .filter((section) => section.items.length > 0);
+
+  return (
+    <Sheet open={open} onOpenChange={setOpen}>
+      <SheetTrigger asChild>
+        <Button variant="ghost" size="icon" className="md:hidden" aria-label="Open navigation menu">
+          <Menu className="size-5" />
+        </Button>
+      </SheetTrigger>
+      <SheetContent side="left" className="w-72 p-0 bg-sidebar text-sidebar-foreground border-sidebar-border">
+        <SheetHeader className="px-6 py-6 text-left">
+          <SheetTitle className="text-sidebar-accent-foreground">MARK</SheetTitle>
+        </SheetHeader>
+        <nav className="px-3 space-y-6 overflow-y-auto" aria-label="Main navigation">
+          {visibleSections.map((section) => (
+            <div key={section.label}>
+              <div className="px-3 mb-2 text-[10px] uppercase tracking-[0.18em] text-sidebar-foreground/40">{section.label}</div>
+              <ul className="space-y-0.5">
+                {section.items.map((item) => {
+                  const active = location.pathname === item.to || location.pathname.startsWith(item.to + "/");
+                  return (
+                    <li key={item.to}>
+                      <NavLink
+                        to={item.to}
+                        onClick={() => setOpen(false)}
+                        className={cn(
+                          "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm",
+                          active ? "bg-sidebar-accent text-sidebar-accent-foreground" : "hover:bg-sidebar-accent/40",
+                        )}
+                      >
+                        <item.icon className="size-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </NavLink>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              logout();
+              navigate("/login", { replace: true });
+            }}
+            className="w-full flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm hover:bg-sidebar-accent/40"
+          >
+            <LogOut className="size-4" /> Sign out
+          </button>
+        </nav>
+      </SheetContent>
+    </Sheet>
   );
 }

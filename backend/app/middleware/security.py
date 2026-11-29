@@ -133,47 +133,37 @@ async def security_headers_middleware(request: Request, call_next):
 
 
 async def sql_injection_protection_middleware(request: Request, call_next):
-    """Middleware to check for SQL injection attempts in request parameters."""
-    # Check query parameters
+    """Observe-only: log suspicious query strings, never reject.
+
+    A regex WAF on natural-language input rejected legitimate HR questions
+    ("how to select a benefits plan", "can I update my address; it's urgent").
+    The real defence is parameterised SQLAlchemy queries everywhere, so this now
+    only records a masked warning for operators and lets the request through.
+    """
     for key, value in request.query_params.items():
-        if check_sql_injection(value):
-            logger.warning(f"SQL injection attempt detected in query param '{key}': {mask_pii(value)}")
-            return JSONResponse(
-                status_code=400,
-                content={"detail": "Invalid request detected"}
-            )
-    
-    # Check path parameters
-    for param in request.path_params.values():
-        if param and check_sql_injection(str(param)):
-            logger.warning(f"SQL injection attempt detected in path param: {mask_pii(str(param))}")
-            return JSONResponse(
-                status_code=400,
-                content={"detail": "Invalid request detected"}
-            )
-    
+        if check_sql_injection(value) and re.search(r"(?i)union.*select|;\s*drop|--\s*$", value):
+            logger.warning("Suspicious SQL-like query param '%s': %s", key, mask_pii(value)[:200])
     return await call_next(request)
 
 
 async def xss_protection_middleware(request: Request, call_next):
-    """Middleware to sanitize inputs and check for XSS patterns."""
+    """Reject only unambiguous script injection in query strings.
+
+    The API returns JSON and never renders query values as HTML, so this is
+    defence in depth, limited to patterns with no legitimate use in a question.
+    """
     xss_patterns = [
-        r"<script[^>]*>.*?</script>",
-        r"javascript:",
-        r"on\w+\s*=",
-        r"<iframe[^>]*>",
-        r"eval\(",
-        r"expression\(",
+        r"<\s*script",
+        r"<\s*iframe",
+        r"javascript\s*:",
     ]
-    
-    # Check query parameters for XSS
     for key, value in request.query_params.items():
         for pattern in xss_patterns:
             if re.search(pattern, value, re.IGNORECASE):
-                logger.warning(f"XSS attempt detected in query param '{key}': {mask_pii(value)}")
+                logger.warning("XSS attempt detected in query param '%s': %s", key, mask_pii(value)[:200])
                 return JSONResponse(
                     status_code=400,
                     content={"detail": "Invalid request detected"}
                 )
-    
+
     return await call_next(request)

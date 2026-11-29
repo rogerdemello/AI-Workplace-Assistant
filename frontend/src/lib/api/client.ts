@@ -43,6 +43,23 @@ export async function extractErrorMessage(response: Response): Promise<string> {
   }
 }
 
+/** Fired whenever an API call fails (non-2xx or network). Screens and the global toast listen to it. */
+export const MARK_API_ERROR_EVENT = "mark:api-error";
+export interface ApiErrorDetail {
+  method: string;
+  path: string;
+  status: number; // 0 = network failure
+}
+
+function reportApiError(method: string, path: string, status: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(new CustomEvent<ApiErrorDetail>(MARK_API_ERROR_EVENT, { detail: { method, path, status } }));
+  } catch {
+    /* non-browser env */
+  }
+}
+
 export async function getJson<T>(path: string): Promise<T | null> {
   const token = await ensureSessionToken(readStoredSession());
   if (!token) return null;
@@ -51,9 +68,13 @@ export async function getJson<T>(path: string): Promise<T | null> {
       method: "GET",
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      reportApiError("GET", path, response.status);
+      return null;
+    }
     return (await response.json()) as T;
   } catch {
+    reportApiError("GET", path, 0);
     return null;
   }
 }
@@ -70,9 +91,13 @@ export async function postJson<T>(path: string, body: unknown): Promise<T | null
       },
       body: JSON.stringify(body),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      reportApiError("POST", path, response.status);
+      return null;
+    }
     return (await response.json()) as T;
   } catch {
+    reportApiError("POST", path, 0);
     return null;
   }
 }
@@ -89,9 +114,13 @@ export async function patchJson<T>(path: string, body: unknown = {}): Promise<T 
       },
       body: JSON.stringify(body),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      reportApiError("PATCH", path, response.status);
+      return null;
+    }
     return (await response.json()) as T;
   } catch {
+    reportApiError("PATCH", path, 0);
     return null;
   }
 }
@@ -106,10 +135,14 @@ export async function deleteJson<T>(path: string): Promise<T | null> {
         Authorization: `Bearer ${token}`,
       },
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      reportApiError("DELETE", path, response.status);
+      return null;
+    }
     if (response.status === 204) return {} as T;
     return (await response.json()) as T;
   } catch {
+    reportApiError("DELETE", path, 0);
     return null;
   }
 }

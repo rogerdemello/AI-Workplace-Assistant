@@ -2,7 +2,7 @@ from .user import User, UserRole, UserStatus
 from .department import Department
 from .conversation import Conversation, Message, ConversationStatus, MessageSender, SentimentLabel
 from .ticket import Ticket, TicketMessage, TicketStatus, TicketPriority, SLA_HOURS
-from .survey import Survey, SurveyResponse
+from .survey import Survey, SurveyResponse, SurveyParticipation
 from .room import Room, RoomBooking
 from .user_profile import UserProfile
 from .conversation_memory import ConversationMemory
@@ -45,16 +45,24 @@ from .analytics import (
     ResponseSuggestion,
 )
 from .audit_log import AuditLog
-from .document import Document, DocumentChunk
+from .document import Document, DocumentChunk, DocumentChunkEmbedding
 from .meeting_event import MeetingEvent
 from .whatsapp_link import WhatsappLink
 from .offboarding_task import OffboardingTask
+from .data_assist import (
+    AttendanceRecord,
+    Payslip,
+    CompanyHoliday,
+    CareerLevel,
+    EmployeeSkill,
+    LearningCourse,
+)
 
 __all__ = [
     "User", "UserRole", "UserStatus", "Department",
     "Conversation", "Message", "ConversationStatus", "MessageSender", "SentimentLabel",
     "Ticket", "TicketMessage", "TicketStatus", "TicketPriority", "SLA_HOURS",
-    "Survey", "SurveyResponse",
+    "Survey", "SurveyResponse", "SurveyParticipation",
     "Room", "RoomBooking",
     "UserProfile", "ConversationMemory",
     "HRAction", "HRActionType", "HRActionStatus",
@@ -92,4 +100,5 @@ __all__ = [
     "WebhookStatus",
     "SlackIntegration",
     "AnonymousFeedback",
+    "AttendanceRecord", "Payslip", "CompanyHoliday", "CareerLevel", "EmployeeSkill", "LearningCourse",
 ]

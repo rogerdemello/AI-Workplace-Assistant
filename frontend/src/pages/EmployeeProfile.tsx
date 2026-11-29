@@ -54,7 +54,7 @@ export default function EmployeeProfile() {
     getEmployeeTimeline(id).then(setTimeline);
   }, [id]);
 
-  const isSelf = Boolean(emp && session && (session.id === emp.id || session.email === emp.email));
+  const isSelf = Boolean(emp && session && (session.userId === emp.id || session.email === emp.email));
 
   if (!id || loadState === "missing") {
     return (

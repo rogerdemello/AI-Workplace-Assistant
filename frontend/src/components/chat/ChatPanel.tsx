@@ -1,13 +1,32 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Send, Sparkles, X, Maximize2, Minimize2, ChevronDown, Paperclip, MessageSquarePlus, Mail } from "lucide-react";
+import { Send, Sparkles, X, Maximize2, Minimize2, ChevronDown, Paperclip, MessageSquarePlus, Mail, Mic, Square, Volume2, VolumeX } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { useChat, MOOD_CHOICES } from "@/contexts/ChatContext";
 import type { ChatAttachmentMeta } from "@/lib/chat-api";
 import { formatFlowStepLabel } from "@/lib/flow-metadata-ui";
 import { MessageBubble } from "./MessageBubble";
 import { cn } from "@/lib/utils";
+import { CHAT_LANGUAGES, mergeDictation, speechLocale, type ChatLanguage } from "@/lib/chat-language";
+import { fetchLanguage, readLocalLanguage, saveLanguage } from "@/lib/api/language";
+import { canSpeak, speak, stopSpeaking, useDictation } from "@/hooks/use-speech";
+
+const READ_ALOUD_KEY = "mark.chat.readAloud";
+function readReadAloud(): boolean {
+  try {
+    return window.localStorage.getItem(READ_ALOUD_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Chip label -> the full sentence MARK should receive (bare labels like "Raise complaint" become the issue text). */
+const QUICK_ACTION_TEXT: Record<string, string> = {
+  "Apply leave": "I want to apply for leave",
+  "Raise complaint": "I want to raise a complaint",
+  "Ask policy": "I have a question about company policy",
+};
 
 export function ChatPanel() {
   const { session } = useAuth();
@@ -39,9 +58,58 @@ export function ChatPanel() {
   const navigate = useNavigate();
   const flowLabel = formatFlowStepLabel(flowMetadata);
   const [input, setInput] = useState("");
+  const [pendingDate, setPendingDate] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const [language, setLanguage] = useState<ChatLanguage>(() => readLocalLanguage());
+  const [readAloud, setReadAloud] = useState<boolean>(() => readReadAloud());
+  const dictationBase = useRef("");
+  const lastSpokenId = useRef<string | null>(null);
+  const locale = speechLocale(language, typeof navigator !== "undefined" ? navigator.language : "en-US");
+  const dictation = useDictation(locale, (text) => setInput(mergeDictation(dictationBase.current, text)));
+  const speechOut = canSpeak();
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchLanguage().then((lang) => {
+      if (!cancelled) setLanguage(lang);
+    });
+    return () => {
+      cancelled = true;
+      stopSpeaking();
+    };
+  }, [session?.email]);
+
+  const changeLanguage = (next: ChatLanguage) => {
+    setLanguage(next);
+    void saveLanguage(next);
+  };
+
+  const toggleReadAloud = () => {
+    const next = !readAloud;
+    setReadAloud(next);
+    try {
+      window.localStorage.setItem(READ_ALOUD_KEY, next ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+    if (!next) stopSpeaking();
+  };
+
+  // Mark the current last message as already heard whenever read-aloud is switched on.
+  useEffect(() => {
+    if (readAloud) lastSpokenId.current = messages[messages.length - 1]?.id ?? null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readAloud]);
+
+  useEffect(() => {
+    if (!readAloud || isTyping) return;
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== "assistant" || !last.text || last.id === lastSpokenId.current) return;
+    lastSpokenId.current = last.id;
+    speak(last.text, speechLocale(language, navigator.language));
+  }, [messages, isTyping, readAloud, language]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
@@ -121,6 +189,31 @@ export function ChatPanel() {
                 Online · Confidential
               </div>
             </div>
+            <select
+              value={language}
+              onChange={(e) => changeLanguage(e.target.value as ChatLanguage)}
+              aria-label="Chat language"
+              title="Language MARK replies in"
+              className="h-7 max-w-[7.5rem] rounded-md bg-white/10 text-[11px] text-primary-foreground px-1.5 border border-white/10 focus:outline-none focus:border-white/40"
+            >
+              {CHAT_LANGUAGES.map((l) => (
+                <option key={l.code} value={l.code} className="text-foreground">
+                  {l.code === "auto" ? "Auto-detect" : `${l.label} · ${l.native}`}
+                </option>
+              ))}
+            </select>
+            {speechOut && (
+              <button
+                type="button"
+                onClick={toggleReadAloud}
+                className={cn("p-1.5 rounded-md hover:bg-white/10 transition-colors", readAloud && "bg-white/15")}
+                title={readAloud ? "Read-aloud on — click to turn off" : "Read MARK's replies aloud"}
+                aria-label={readAloud ? "Turn off read aloud" : "Turn on read aloud"}
+                aria-pressed={readAloud}
+              >
+                {readAloud ? <Volume2 className="size-4" /> : <VolumeX className="size-4" />}
+              </button>
+            )}
             <button
               type="button"
               onClick={startNewChat}
@@ -232,7 +325,7 @@ export function ChatPanel() {
             {quickActions.map((option) => (
               <button
                 key={option}
-                onClick={() => void send(option)}
+                onClick={() => void send(QUICK_ACTION_TEXT[option] ?? option)}
                 className="h-7 rounded-full bg-white border border-border px-3 text-xs hover:border-accent transition-colors"
               >
                 {option}
@@ -264,15 +357,29 @@ export function ChatPanel() {
               </div>
             ) : null}
             {control.kind === "date" ? (
-              <input
-                type="date"
-                onChange={(event) => {
-                  if (event.target.value) {
-                    void onDateAction(event.target.value);
-                  }
-                }}
-                className="h-9 rounded-lg border border-border bg-white px-3 text-sm"
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={pendingDate}
+                  min="2000-01-01"
+                  max="2100-12-31"
+                  onChange={(event) => setPendingDate(event.target.value)}
+                  aria-label="Choose a date"
+                  className="h-9 rounded-lg border border-border bg-white px-3 text-sm"
+                />
+                <button
+                  type="button"
+                  disabled={!/^(20\d{2})-\d{2}-\d{2}$/.test(pendingDate)}
+                  onClick={() => {
+                    const value = pendingDate;
+                    setPendingDate("");
+                    void onDateAction(value);
+                  }}
+                  className="rounded-full bg-ink text-primary-foreground px-4 py-1.5 text-xs disabled:opacity-40"
+                >
+                  Use this date
+                </button>
+              </div>
             ) : null}
           </div>
         ) : null}
@@ -331,6 +438,30 @@ export function ChatPanel() {
             >
               <Paperclip className="size-4" />
             </button>
+            {dictation.supported && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (dictation.listening) {
+                    dictation.stop();
+                  } else {
+                    dictationBase.current = input;
+                    dictation.start();
+                  }
+                }}
+                className={cn(
+                  "size-9 rounded-lg border grid place-items-center transition-colors",
+                  dictation.listening
+                    ? "border-danger bg-danger/10 text-danger animate-pulse"
+                    : "border-border bg-card text-muted-foreground hover:border-accent",
+                )}
+                aria-label={dictation.listening ? "Stop voice input" : "Start voice input"}
+                aria-pressed={dictation.listening}
+                title={dictation.listening ? "Listening… click to stop" : `Dictate (${locale})`}
+              >
+                {dictation.listening ? <Square className="size-4" /> : <Mic className="size-4" />}
+              </button>
+            )}
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -357,6 +488,7 @@ export function ChatPanel() {
               <Send className="size-4" />
             </button>
           </div>
+          {dictation.error && <div className="text-[11px] text-danger mt-2 px-1" role="alert">{dictation.error}</div>}
           <div className="text-[10px] text-muted-foreground mt-2 px-1">
             Conversations with MARK are confidential. HR sees only what you choose to escalate.
           </div>

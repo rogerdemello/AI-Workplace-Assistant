@@ -37,7 +37,30 @@ class MockAzureOpenAIClient:
         }
 
     def embeddings(self, text: str, engine: Optional[str] = None) -> List[float]:
-        return [0.1] * 1536
+        """Deterministic hashed bag-of-words vector.
+
+        Texts sharing vocabulary get a high cosine similarity and unrelated texts a
+        low one, so retrieval behaves sensibly in mock mode (a constant vector made
+        every chunk look identical).
+        """
+        import hashlib
+        import math
+        import re
+
+        dim = 512
+        vec = [0.0] * dim
+        stop = {"the", "a", "an", "is", "are", "of", "to", "in", "for", "on", "and", "or", "my", "i", "do", "we",
+                "what", "how", "our", "your", "can", "it", "this", "that", "with", "be", "me", "you"}
+        for tok in re.findall(r"[a-z0-9]+", (text or "").lower()):
+            if tok in stop or len(tok) < 2:
+                continue
+            idx = int(hashlib.md5(tok.encode()).hexdigest(), 16) % dim
+            vec[idx] += 1.0
+        norm = math.sqrt(sum(v * v for v in vec))
+        if norm == 0:
+            vec[0] = 1.0
+            return vec
+        return [v / norm for v in vec]
 
     def chat_completion_stream(
         self,

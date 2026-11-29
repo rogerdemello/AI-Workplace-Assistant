@@ -55,7 +55,7 @@ export function LeaveRequestDialog({ onCreated }: Props) {
       reason: reason || undefined,
     });
     setSubmitting(false);
-    if (!result.ok) {
+    if (result.ok === false) {
       toast.error(result.error);
       return;
     }

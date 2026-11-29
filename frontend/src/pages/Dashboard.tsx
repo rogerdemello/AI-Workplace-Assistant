@@ -29,6 +29,7 @@ import { cn } from "@/lib/utils";
 import { useEffect, useMemo, useState } from "react";
 import { subscribeToSse } from "@/lib/api/client";
 import { useChat } from "@/contexts/ChatContext";
+import { parseServerDate } from "@/lib/utils";
 
 const toneStyles = {
   positive: { ring: "ring-emerald/30", icon: Heart, iconCls: "text-emerald bg-emerald-soft" },
@@ -99,7 +100,7 @@ export default function Dashboard() {
           </p>
           {data?.last_chat_sentiment_at && (
             <p className="mt-1 text-[11px] text-muted-foreground/70">
-              Last updated from chat: {new Date(data.last_chat_sentiment_at).toLocaleString()}
+              Last updated from chat: {parseServerDate(data.last_chat_sentiment_at).toLocaleString()}
             </p>
           )}
           <div className="mt-4 flex flex-wrap gap-2">
@@ -109,7 +110,7 @@ export default function Dashboard() {
             <Link to="/employees?risk=watch" className="text-xs px-3 py-1.5 rounded-full border border-border bg-card hover:bg-secondary transition-colors">
               Open watchlist
             </Link>
-            <Link to="/tickets?status=escalated&priority=critical" className="text-xs px-3 py-1.5 rounded-full border border-border bg-card hover:bg-secondary transition-colors">
+            <Link to="/tickets?status=escalated&priority=urgent" className="text-xs px-3 py-1.5 rounded-full border border-border bg-card hover:bg-secondary transition-colors">
               Escalated critical tickets
             </Link>
           </div>
@@ -166,7 +167,7 @@ export default function Dashboard() {
                       <div className="block rounded-2xl border border-border bg-card p-5 hover:shadow-elevated transition-shadow h-full">
                         {(() => {
                           const staleSignalDays = Number(data?.sentiment_stale_days ?? 7);
-                          const lastTs = h.sentiment_last_updated_at ? new Date(h.sentiment_last_updated_at) : null;
+                          const lastTs = h.sentiment_last_updated_at ? parseServerDate(h.sentiment_last_updated_at) : null;
                           const ageMs = lastTs ? Date.now() - lastTs.getTime() : 0;
                           const stale = !lastTs || Number.isNaN(lastTs.getTime()) || ageMs > staleSignalDays * 24 * 60 * 60 * 1000;
                           return stale ? (
@@ -216,7 +217,7 @@ export default function Dashboard() {
                           <div className="mt-1 text-xs text-muted-foreground">
                             Sentiment updated:{" "}
                             <span className="text-foreground">
-                              {new Date(h.sentiment_last_updated_at).toLocaleString()}
+                              {parseServerDate(h.sentiment_last_updated_at).toLocaleString()}
                             </span>
                           </div>
                         )}

@@ -59,12 +59,11 @@ export function buildTicketDetailView(tickets: Ticket[]): TicketDetailView[] {
       employeeSnapshot: {
         sentimentLabel: sentiment.label,
         riskLabel: ticket.priority === "urgent" || ticket.priority === "high" ? "High" : ticket.priority === "medium" ? "Medium" : "Low",
-        lastActive: "2 hours ago",
+        lastActive: "Not tracked",
         openTickets: openCountByUser[ticket.raisedBy || ""] || 1,
       },
       thread: [
         { by: "employee", text: ticket.summary || ticket.title },
-        { by: "mark", text: "Thanks for sharing this — I can route this to HR and track the response for you." },
       ],
       timeline,
     };

@@ -2,6 +2,15 @@ import pytest
 from fastapi import status
 
 
+import pytest as _pytest_sr
+
+
+@_pytest_sr.fixture(autouse=True)
+def _self_registration_on(monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "ALLOW_SELF_REGISTRATION", True)
+
+
 class TestUserRegistration:
     """Tests for user registration endpoint."""
 
