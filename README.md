@@ -135,7 +135,7 @@ cd frontend; npm install; npm run dev -- --port 8080
 ```
 
 Sign in at http://localhost:8080/login with `hr1@mark.ai` / `emp1@mark.ai` (password `password123`; dev builds show one-click buttons).
-Upload `docs/sample_policies/*.md` on the Knowledge Base page (as HR) to try grounded policy answers.
+Load the sample policy PDFs with `python -m scripts.seed_policies` (or upload `docs/sample_policies/*.pdf` on the Knowledge Base page as HR) to try grounded policy answers. `docs/SAMPLE_CONVERSATIONS.md` has a demo script.
 
 **Real AI:** set `AI_USE_MOCK=false` and either `OPENAI_API_KEY` (+ optional `OPENAI_MODEL`, `OPENAI_BASE_URL`) or the `AZURE_OPENAI_*` settings. See `.env.example`.
 
@@ -212,6 +212,7 @@ python -m scripts.smoke_e2e
 pytest
 
 # Load probe: concurrent chat + HR analytics, reports p50/p95/p99 per endpoint.
+# (scripts.load_test is the budget-checking variant that provisions its own users in a local DB — see docs/LOAD_TEST.md.)
 # Point it at staging — a local SQLite backend measures SQLite, not production.
 python -m scripts.loadtest --base-url https://staging.example.com \
     --employees 25 --hr 5 --duration 60
