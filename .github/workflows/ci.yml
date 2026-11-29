@@ -145,7 +145,8 @@ jobs:
 
   browser-e2e:
     name: Browser E2E (Playwright)
-    runs-on: ubuntu-latest
+    # Pinned: Playwright cannot install Chromium on the newer ubuntu-latest image (ubuntu26.04).
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     needs: [backend-tests, frontend-build]
     steps:
