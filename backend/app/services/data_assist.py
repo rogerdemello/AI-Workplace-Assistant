@@ -235,13 +235,32 @@ def career_report(db: Session, user: User, target: Optional[str] = None) -> Dict
         target_level = next((lv for lv in levels if lv.title.lower() == t), None) or next(
             (lv for lv in levels if t in lv.title.lower()), None
         )
-    elif current:
-        nxt = [lv for lv in levels if lv.track == current.track and lv.rank > current.rank]
-        target_level = nxt[0] if nxt else None
+    inferred = False
+    if not target:
+        if not current and levels and mine:
+            # Designation doesn't name a career level ("Team Member"): place the employee by their
+            # skills — the highest level whose required skills they already meet — so a gap can show.
+            def _meets(lv: CareerLevel) -> bool:
+                reqs = [r for r in (lv.required_skills or []) if str(r.get("skill", "")).strip()]
+                return bool(reqs) and all(
+                    mine.get(_norm_skill(str(r["skill"])), ("", 0))[1] >= int(r.get("level", 1) or 1) for r in reqs
+                )
+
+            met = [lv for lv in levels if _meets(lv)]
+            if met:
+                current = max(met, key=lambda lv: lv.rank)
+            else:
+                first = min(levels, key=lambda lv: lv.rank)
+                target_level = first
+            inferred = True
+        if current and not target_level:
+            nxt = [lv for lv in levels if lv.track == current.track and lv.rank > current.rank]
+            target_level = nxt[0] if nxt else None
 
     report: Dict[str, Any] = {
         "has_data": bool(levels),
         "current_level": _level_brief(current),
+        "current_level_inferred": inferred,
         "target_level": _level_brief(target_level),
         "my_skills": [{"skill": n, "proficiency": p} for n, p in sorted(mine.values())],
         "skills_gap": [],
