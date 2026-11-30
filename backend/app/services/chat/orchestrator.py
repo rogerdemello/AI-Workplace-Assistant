@@ -477,6 +477,10 @@ class ConversationOrchestrator:
                 return fast
             from ..advisors.handlers import DATA_HANDLERS
 
+            # The router picked the policy advisor but the intent was generic: answer from the
+            # knowledge base rather than letting the model improvise "I don't have that document".
+            if self._decision and self._decision.advisor == "policy" and not self.service.flow_context.get("pending_intent"):
+                return self.service._handle_policy_query(message)
             kb_answer = self.service._kb_first_answer(message)
             if kb_answer:
                 return kb_answer
@@ -544,6 +548,16 @@ class ConversationOrchestrator:
                 message,
                 current_data=contract.get("data"),
             )
+            # A direct answer to "what's the reason?" is the reason, even when it also looks like a
+            # leave type ("fever", "sick") and the extractor therefore claimed it for another slot.
+            if (
+                self.service.flow_context.get("last_question") == "reason"
+                and not (extracted or {}).get("reason")
+                and not (contract.get("data") or {}).get("reason")
+                and (message or "").strip()
+            ):
+                extracted = dict(extracted or {})
+                extracted["reason"] = message.strip()[:200]
             filled = fill_slots(
                 self.flow_manager,
                 flow_name=flow_name,
