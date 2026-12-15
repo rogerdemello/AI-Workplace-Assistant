@@ -1,5 +1,7 @@
 # MARK — AI Workplace Assistant
 
+**An HR assistant that answers employees from your own policy documents, runs leave and complaint workflows, and shows HR where morale is slipping before people leave.**
+
 MARK is an AI-native HR and employee intelligence platform: a floating chat
 widget for employees, an analytics dashboard for HR, and a multi-agent
 backend that runs sentiment, proactive nudges, complaint workflows, leave,
@@ -8,6 +10,28 @@ calendar, room booking).
 
 The codebase is a FastAPI service and a Vite + React frontend designed to
 ship as a dedicated deployment per customer.
+
+<!-- Screenshots go here once captured, e.g.:
+<p align="center">
+  <img src="docs/images/chat.png" width="49%" alt="Employee chat answering a policy question with a source" />
+  <img src="docs/images/dashboard.png" width="49%" alt="HR dashboard with sentiment trend and department heatmap" />
+</p>
+-->
+
+## Reviewing this project? A 5-minute tour
+
+1. Run it locally with the [quick start](#quick-start-no-cloud-services-needed). It needs no cloud accounts: SQLite plus a stub AI model.
+2. Sign in as the employee (`emp1@mark.ai`) and ask the questions in [`docs/SAMPLE_CONVERSATIONS.md`](docs/SAMPLE_CONVERSATIONS.md). Policy answers cite the uploaded PDFs, and a question the documents don't cover gets an honest "I couldn't find this" plus an HR hand-off.
+3. Sign in as HR (`hr1@mark.ai`) and open `/dashboard` (KPIs, sentiment trend, department heatmap, at-risk employees) and `/tickets` (SLA countdown, escalation actions).
+4. Skim the engineering evidence: [CI](.github/workflows/ci.yml), the pytest suite in `backend/tests/`, Alembic migrations in `backend/alembic/`, the audit-log middleware, and [`docs/DEPLOY.md`](docs/DEPLOY.md).
+
+| If you care about | Look at |
+|---|---|
+| Product behaviour | `docs/SAMPLE_CONVERSATIONS.md`, `docs/HR_METRICS.md` |
+| Architecture | `backend/app/` (agents, RAG, sentiment pipeline), `docs/SCREEN_API_MAP.md` |
+| Safety and privacy | anonymous tickets, PII masking in agent output, field-level encryption, [`docs/DATA_RETENTION.md`](docs/DATA_RETENTION.md) |
+| Running it in production | `docs/DEPLOY.md`, `docs/WORKERS.md`, `/healthz` and `/readyz` |
+| What is unfinished | [`docs/ROADMAP.md`](docs/ROADMAP.md) |
 
 ## What's in the repo
 
@@ -114,6 +138,32 @@ For HR: [what the numbers mean](docs/HR_METRICS.md) and
 
 Runs entirely on SQLite with a stub AI model — good for demos and development.
 
+**macOS / Linux**
+
+```bash
+# 1. Backend
+cd backend
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+
+# 2. Minimal .env in the repo root (SECRET_KEY must not be the placeholder)
+cat > ../.env <<EOF
+DATABASE_URL=sqlite:///./local.db
+SECRET_KEY=$(.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(48))")
+AI_USE_MOCK=true
+ENABLE_DEMO_LOGIN=true
+EOF
+
+# 3. Seed demo users and start the API
+.venv/bin/python -m scripts.seed_dummy_users
+.venv/bin/python -m uvicorn app.main:app --port 8000
+
+# 4. Frontend (new terminal)
+cd frontend && npm install && npm run dev -- --port 8080
+```
+
+**Windows (PowerShell)**
+
 ```powershell
 # 1. Backend
 cd backend
@@ -122,7 +172,7 @@ python -m venv .venv
 
 # 2. Minimal .env in the repo root
 #    DATABASE_URL=sqlite:///./local.db
-#    SECRET_KEY=<any long random string>
+#    SECRET_KEY=<any long random string, not the placeholder>
 #    AI_USE_MOCK=true
 #    ENABLE_DEMO_LOGIN=true        # local only
 
@@ -133,6 +183,8 @@ python -m venv .venv
 # 4. Frontend (new terminal)
 cd frontend; npm install; npm run dev -- --port 8080
 ```
+
+`ENABLE_DEMO_LOGIN` is for local demos only: it lets anyone request an HR-role token.
 
 Sign in at http://localhost:8080/login with `hr1@mark.ai` / `emp1@mark.ai` (password `password123`; dev builds show one-click buttons).
 Load the sample policy PDFs with `python -m scripts.seed_policies` (or upload `docs/sample_policies/*.pdf` on the Knowledge Base page as HR) to try grounded policy answers. `docs/SAMPLE_CONVERSATIONS.md` has a demo script.
