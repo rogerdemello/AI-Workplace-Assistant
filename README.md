@@ -189,6 +189,12 @@ cd frontend; npm install; npm run dev -- --port 8080
 Sign in at http://localhost:8080/login with `hr1@mark.ai` / `emp1@mark.ai` (password `password123`; dev builds show one-click buttons).
 Load the sample policy PDFs with `python -m scripts.seed_policies` (or upload `docs/sample_policies/*.pdf` on the Knowledge Base page as HR) to try grounded policy answers. `docs/SAMPLE_CONVERSATIONS.md` has a demo script.
 
+### Deploy a free demo on Render
+
+[`render.yaml`](render.yaml) is a Render Blueprint that deploys a public **sandbox**: the API with SQLite and the stub AI model, plus the frontend as a static site with one-click demo sign-in. In Render choose **New → Blueprint** and point it at this repo.
+
+It runs as `ENVIRONMENT=staging` with demo login enabled, so use it with fake data only. The free tier sleeps when idle (first load takes about a minute) and resets its disk on restart, so demo users and sample policies are re-seeded on every start. For a real deployment see [`docs/DEPLOY.md`](docs/DEPLOY.md).
+
 **Real AI:** set `AI_USE_MOCK=false` and either `OPENAI_API_KEY` (+ optional `OPENAI_MODEL`, `OPENAI_BASE_URL`) or the `AZURE_OPENAI_*` settings. See `.env.example`.
 
 ### MARK advisors

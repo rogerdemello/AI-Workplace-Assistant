@@ -1,0 +1,65 @@
+# Render Blueprint: free public DEMO of MARK (sandbox, not production).
+#
+# What this deploys
+#   mark-hr-api   FastAPI backend, SQLite, stub AI model (AI_USE_MOCK), demo login on
+#   mark-hr-demo  Vite/React frontend as a static site, demo sign-in buttons on
+#
+# Why ENVIRONMENT=staging: ENVIRONMENT=production deliberately refuses to start with
+# demo login, mock AI or SQLite (see app/config.py). This blueprint is a sandbox with
+# fake data only. Do not put real employee data or real API keys on it.
+#
+# Free-tier behaviour
+#   - Services sleep after ~15 minutes idle; the first request afterwards takes about a minute.
+#   - The disk is wiped on every restart/redeploy. The start command re-seeds the demo
+#     users and sample policies each time (both seed scripts are idempotent).
+#
+# Service names must be unique across Render. If "mark-hr-api" or "mark-hr-demo" is taken,
+# Render adds a suffix to the URL; update VITE_API_URL and CORS_ALLOW_ORIGINS below to match
+# the real URLs and redeploy.
+
+services:
+  - type: web
+    name: mark-hr-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: >-
+      cd backend &&
+      python -m scripts.seed_dummy_users &&
+      python -m scripts.seed_policies &&
+      python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: ENVIRONMENT
+        value: staging
+      - key: DATABASE_URL
+        value: sqlite:///./demo.db
+      - key: SECRET_KEY
+        generateValue: true
+      - key: AI_USE_MOCK
+        value: "true"
+      - key: ENABLE_DEMO_LOGIN
+        value: "true"
+      - key: CORS_ALLOW_ORIGINS
+        value: https://mark-hr-demo.onrender.com
+
+  - type: web
+    name: mark-hr-demo
+    runtime: static
+    buildCommand: cd frontend && npm ci && npm run build
+    staticPublishPath: frontend/dist
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: VITE_API_URL
+        value: https://mark-hr-api.onrender.com
+      # Shows the one-click "Sign in as HR / Employee" buttons on the login page
+      - key: VITE_DEMO_MODE
+        value: "true"
+    routes:
+      # Single-page app: send every path to index.html so /dashboard etc. work on refresh
+      - type: rewrite
+        source: /*
+        destination: /index.html
